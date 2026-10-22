@@ -8,6 +8,9 @@ from investigation_rag.gui.knowledge_graph_layout import graph_positions
 from investigation_rag.gui.knowledge_graph_view import KnowledgeGraphView, KGNodeItem
 
 
+pytestmark = pytest.mark.usefixtures("graph_app")
+
+
 def claims(count):
     return [{"id": i + 1, "subject_id": i + 1, "object_id": i + 2, "subject": f"Node {i + 1}",
              "object": f"Node {i + 2}", "subject_type": "object", "object_type": "object",

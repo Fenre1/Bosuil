@@ -179,8 +179,25 @@ not establish quality. The tab supplies per-run diagnostics and source review;
 automatic gold-set precision/recall scoring is not included.
 
 Documents, Graph, Relationships and Build log are subtabs; evidence is on the
-right. Drag nodes, click for one-hop focus, use search, wheel zoom, background
-pan and Fit graph. **Nodes shown** selects a numeric display limit or **All**
+right. Drag nodes, click for focus, use search, wheel zoom, background
+pan and Fit graph. **Find a node** replaces the full identity dropdown with a
+200 ms debounced search over cached names, types, source filenames and node IDs.
+The popup holds at most 30 results, prioritises name prefixes, and distinguishes
+namesakes by type, source and ID. Keyboard selection and clearing are supported.
+Edit/merge dialogs use the same bounded selector. Selecting a node shows its
+one- or two-hop induced neighborhood in either relationship direction. Traversal
+uses only claims matching the current search/review filters; hidden relationships
+cannot act as bridges. Clearing focus restores the previous search/review scope.
+
+**Automatic overview** shows connected components rather than constructing a
+full drawing when more than 1,000 nodes match and no node/group is selected.
+The overview is a model-backed table with node and source-claim counts; isolated
+nodes share one row. Double-click/Enter explores a group. **Clear focus / group**
+returns to the overview; **All matching nodes** explicitly requests the full
+drawing. The mode persists per investigation. These are display/navigation
+choices; no graph records are discarded or merged.
+
+**Nodes shown** selects a numeric display limit or **All**
 (the default), subject to the search/review/focus filters. The maximum numeric
 choice follows the available matching nodes, with no fixed 60-node ceiling.
 The graph groups identical labelled edges; the table retains every filtered
@@ -198,7 +215,50 @@ successive nodes stay close at row boundaries. These deterministic layouts avoid
 an empty outer circle. Pairwise spring matrices are bounded per small component;
 large graphs retain linear storage for nodes/connections. NumPy is already an
 application dependency.
+The relationship table is a `QTableView`/`QAbstractTableModel` over claim records,
+avoiding one stored Qt item per cell. General search is debounced for 200 ms and
+uses precomputed search strings. A still-visible selected claim retains its
+evidence preview. The graph only updates on its active subtab; switching tabs
+without data changes preserves the scene, zoom and pan.
+
+Graphs over 1,000 nodes or 2,000 distinct labelled edges use one custom scene item
+with batched paths/point arrays, rather than items for every node, edge and label.
+Detailed smaller neighborhoods retain individually movable/selectable items.
+Both renderers share curved-edge/arrow geometry. Labels are skipped below useful
+zoom levels, with hover tooltips for evidence and node identities. Batched node
+hit testing uses a spatial hash; node dragging previews the new position and
+updates connected geometry on release. Parallel properties, qualified claims,
+self-loops and individually selectable relationships remain available.
+
+Layout results and the last rendered scope are cached. Large layout calculations
+run in the Qt thread pool and publish back to the GUI thread. A view retains at
+most one running layout and one replacement request; obsolete results never
+replace a newer scope. Investigation changes, leaving the graph tab and shutdown
+invalidate pending draws. Qt objects are created/updated only on the GUI thread.
 No graph server or new dependency is needed. Diagnostics are in **Build log**.
+
+### Synthetic UI benchmark
+
+Run `python scripts/benchmark_knowledge_graph.py --panel` with the project's
+environment. The default fixture has 25,000 nodes and 9,600 directed relationships
+(9,600 disconnected pairs plus 5,800 isolated nodes). It measures renderer build,
+fit/paint, unchanged redraw, table indexing, overview, lookup and filtering.
+`--screenshots <directory>` also saves synthetic overview/full-graph previews.
+
+On the development machine (Windows, Python 3.14.3, Qt 5.15.2, offscreen
+1,000×700 graph viewport), the original viewer took 1.575 s to construct 69,200
+scene items, 0.255 s to fit/paint and 1.617 s for an unchanged redraw. An initial
+batched run took 0.550 s to build one scene item, 0.030 s to fit/paint and 0.049 s
+for an unchanged redraw. These are single-run synthetic observations, not timing
+guarantees for real investigations, other graph topologies or display hardware.
+The native renderer is retained on this evidence; Sigma.js/WebEngine has not
+been added or benchmarked against it.
+The Windows offscreen platform may have no fonts registered. For readable
+previews, pass `--font C:/Windows/Fonts/segoeui.ttf` (or another available font).
+A run with that font took 0.673 s to build, 0.032 s to fit/paint and 0.070 s for
+unchanged redraw; panel indexing/table preparation took 0.067 s, overview 0.018 s,
+lookup 0.002 s and filtering/painting 0.015 s. Lookup returns 30 suggestions from
+9,600 matches. These figures exclude the intentional 200 ms typing debounce.
 
 ## JSON import/export
 

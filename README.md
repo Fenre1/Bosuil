@@ -223,12 +223,20 @@ archives include the graph database as well.
 
 The model defaults to your configured answer model. Historical Llama 3 8B paper
 results are a baseline, not a recommendation over current Qwen/Gemma models.
-Compare models on your own sources. **Nodes shown** lets you choose a display
-limit or **All** (the default); search/review filters still apply. **Connected
-groups** packs related nodes together, while **Compact grid** offers a uniform
-layout. **Rearrange** resets dragged positions; **Fit graph** fits the current
-view. Display preferences persist per investigation. The relationship table
-retains the complete filtered claim set regardless of the display limit.
+Compare models on your own sources. **Find a node** searches names, types, source
+filenames and IDs with at most 30 suggestions. Select a result to explore its
+**1 hop** or **2 hops** neighborhood; **Clear focus / group** restores the full
+scope. Text and review filters apply to both the graph and relationship table.
+**Automatic overview** shows connected groups above 1,000 matching nodes;
+double-click a group to explore it, or choose **All matching nodes** for the
+complete graph. Isolated nodes share an overview row and remain searchable.
+**Nodes shown** lets you choose a numeric display limit or **All** (the default).
+The relationship table retains every filtered source claim regardless of this
+visual limit. Large graphs use batched drawing and background layout calculations;
+labels appear when zoomed in or when hovering over a node.
+**Connected groups** packs related nodes together; **Compact grid** offers a
+uniform layout. **Rearrange** resets dragged positions; **Fit graph** fits the
+current view. Display preferences persist per investigation.
 
 **Import graph** reads existing Bosuil knowledge graph JSON exports, including
 older v1 exports. It adds nodes, relationships, exact evidence quotes, properties

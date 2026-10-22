@@ -10,13 +10,14 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter,
-    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QStackedLayout, QTableView, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from investigation_rag.config import AppConfig
 from investigation_rag.db.sqlite_db import SQLiteDB, utc_now
 from investigation_rag.gui.chunk_preview import ChunkPreview
 from investigation_rag.gui.knowledge_graph_view import KnowledgeGraphView
+from investigation_rag.gui.knowledge_graph_models import ClaimTableModel, ComponentTableModel, NodeFinder, component_rows
 from investigation_rag.knowledge_graph import (
     KGModelClient, KGSettings, KGStore, NODE_TYPES, RELATIONS, RELATION_GROUPS, build_graph, settings_from_saved,
 )
@@ -75,6 +76,15 @@ class KnowledgeGraphPanel(QWidget):
         self._visible: list[dict] = []
         self._orphan_nodes: list[dict] = []
         self._selected: dict | None = None
+        self._search_text = {}
+        self._node_catalog = {}
+        self._group_nodes = None
+        self._group_label = ""
+        self._graph_dirty = True
+        self._fit_pending = True
+        self._graph_total = 0
+        self._matching_orphans = []
+        self._overview_key = None
         self._relations = tuple(RELATIONS)
 
         layout = QVBoxLayout(self)
@@ -149,20 +159,29 @@ class KnowledgeGraphPanel(QWidget):
         filter_row = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setPlaceholderText("Find an entity, relationship or quote…")
-        self.search.textChanged.connect(self.apply_filters)
+        self.filter_timer = QTimer(self)
+        self.filter_timer.setSingleShot(True)
+        self.filter_timer.setInterval(200)
+        self.filter_timer.timeout.connect(self.apply_filters)
+        self.search.textChanged.connect(lambda: self.filter_timer.start())
         self.review_filter = QComboBox()
         self.review_filter.addItems(["Suggested + accepted", "Accepted", "Suggested", "Rejected", "All"])
         self.review_filter.currentIndexChanged.connect(self.apply_filters)
-        self.focus = QComboBox()
-        self.focus.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.focus.setMinimumContentsLength(12)
-        self.focus.setToolTip("Focus the graph and table on one node; All nodes clears the focus.")
-        self.focus.addItem("All nodes", None)
-        self.focus.currentIndexChanged.connect(self.apply_filters)
         filter_row.addWidget(self.search, 2)
         filter_row.addWidget(self.review_filter)
-        filter_row.addWidget(self.focus, 1)
         workspace_layout.addLayout(filter_row)
+        focus_row = QHBoxLayout()
+        self.focus = NodeFinder()
+        self.focus.changed.connect(self.focus_changed)
+        self.hops = QComboBox()
+        self.hops.addItem("1 hop", 1)
+        self.hops.addItem("2 hops", 2)
+        self.hops.setToolTip("Explore direct neighbors or neighbors of neighbors, in either direction")
+        self.hops.currentIndexChanged.connect(self.apply_filters)
+        self.hops.setEnabled(False)
+        focus_row.addWidget(self.focus, 1)
+        focus_row.addWidget(self.hops)
+        workspace_layout.addLayout(focus_row)
 
         self.views = QTabWidget()
         self.views.addTab(sources, "Documents")
@@ -171,10 +190,33 @@ class KnowledgeGraphPanel(QWidget):
         self.graph = KnowledgeGraphView()
         self.graph.node_selected.connect(self.focus_node)
         self.graph.claim_selected.connect(self.select_claim)
+        self.graph.drawn.connect(self.graph_drawn)
+        self.graph.layout_failed.connect(self.graph_layout_failed)
         self.graph_status = QLabel()
         self.graph_status.setWordWrap(True)
-        graph_layout.addWidget(self.graph, 1)
+        self.graph_status.setTextFormat(Qt.PlainText)
+        self.overview = QTableView()
+        self.overview_model = ComponentTableModel(self)
+        self.overview.setModel(self.overview_model)
+        self.overview.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.overview.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.overview.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.overview.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.overview.activated.connect(self.open_group)
+        self.canvas = QStackedLayout()
+        self.canvas.addWidget(self.overview)
+        self.canvas.addWidget(self.graph)
+        self.canvas.setCurrentWidget(self.graph)
+        graph_layout.addLayout(self.canvas, 1)
         display_tools = QHBoxLayout()
+        self.graph_mode = QComboBox()
+        self.graph_mode.addItem("Automatic overview", "auto")
+        self.graph_mode.addItem("Connected group overview", "groups")
+        self.graph_mode.addItem("All matching nodes", "all")
+        self.graph_mode.setToolTip("Automatic shows connected groups above 1,000 nodes; choose All matching nodes for the full graph")
+        self.graph_mode.currentIndexChanged.connect(self.change_graph_display)
+        self.back_button = QPushButton("Clear focus / group")
+        self.back_button.clicked.connect(self.clear_graph_scope)
         self.node_limit = QSpinBox()
         self.node_limit.setRange(0, 1)  # Updated to the available node count when the graph is drawn.
         self.node_limit.setSpecialValueText("All")
@@ -191,6 +233,8 @@ class KnowledgeGraphPanel(QWidget):
         self.arrange_button.clicked.connect(self.rearrange_graph)
         fit = QPushButton("Fit graph")
         fit.clicked.connect(self.graph.fit_graph)
+        display_tools.addWidget(self.graph_mode)
+        display_tools.addWidget(self.back_button)
         display_tools.addWidget(QLabel("Nodes shown"))
         display_tools.addWidget(self.node_limit)
         display_tools.addWidget(self.graph_layout_choice, 1)
@@ -202,14 +246,15 @@ class KnowledgeGraphPanel(QWidget):
         graph_layout.addLayout(graph_tools)
         self.views.addTab(graph_page, "Graph")
 
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(["Subject", "Relationship", "Object / value", "Property", "Polarity", "Attributed to", "Time", "Review", "Source"])
+        self.table = QTableView()
+        self.claim_model = ClaimTableModel(self)
+        self.table.setModel(self.claim_model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.itemSelectionChanged.connect(self.preview_selection)
+        self.table.selectionModel().selectionChanged.connect(self.preview_selection)
         self.views.addTab(self.table, "Relationships")
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -279,7 +324,18 @@ class KnowledgeGraphPanel(QWidget):
             self.worker.cancel()
         self.investigation_id = investigation_id
         self._selected = None
-        self.graph.positions.clear()
+        self.filter_timer.stop()
+        self.focus.blockSignals(True)
+        self.focus.clear()
+        self.focus.blockSignals(False)
+        self.hops.blockSignals(True)
+        self.hops.setCurrentIndex(0)
+        self.hops.blockSignals(False)
+        self._group_nodes = None
+        self._group_label = ""
+        self._overview_key = None
+        self.graph.reset_graph()
+        self._graph_dirty = self._fit_pending = True
         self.log.clear()
         self.status.setText("Select documents to build their knowledge graph." if investigation_id else "Load an investigation to begin.")
         if investigation_id is not None:
@@ -332,59 +388,147 @@ class KnowledgeGraphPanel(QWidget):
         selected_id = self._selected["id"] if self._selected else None
         self._claims = self.store.claims(self.investigation_id) if self.investigation_id is not None else []
         self._orphan_nodes = self.store.orphan_nodes(self.investigation_id) if self.investigation_id is not None else []
-        focus_id = self.focus.currentData()
-        self.focus.blockSignals(True)
-        self.focus.clear()
-        self.focus.addItem("All nodes", None)
-        names = {}
-        for claim in self._claims:
-            for role in ("subject", "object"):
-                names[claim[role + "_id"]] = f"{claim[role]} · {claim[role + '_type']} · #{claim[role + '_id']}"
-        for node in self._orphan_nodes:
-            names[node["id"]] = f"{node['name']} · {node['node_type']} · #{node['id']}"
-        for node_id, name in sorted(names.items(), key=lambda entry: entry[1].casefold()):
-            self.focus.addItem(name, node_id)
-        self.focus.setCurrentIndex(max(0, self.focus.findData(focus_id)))
-        self.focus.blockSignals(False)
+        self.index_claims()
+        self._overview_key = None
         self.apply_filters()
         if selected_id is not None:
             self.select_claim(selected_id, switch=False)
 
+    def index_claims(self):
+        self._indexed_claims = self._claims
+        nodes, sources = {}, {}
+        self._search_text = {}
+        for claim in self._claims:
+            self._search_text[claim["id"]] = " ".join(str(claim.get(k, "")) for k in
+                ("subject", "predicate", "object", "quote", "path", "attribution", "time_text", "attribute")).casefold()
+            for role in ("subject", "object"):
+                node_id = claim[role + "_id"]
+                nodes[node_id] = {"id": node_id, "name": claim[role], "node_type": claim[role + "_type"]}
+                sources.setdefault(node_id, set()).add(Path(claim["path"]).name)
+        for node in self._orphan_nodes:
+            nodes[node["id"]] = dict(node)
+        for node_id, node in nodes.items():
+            node["source"] = ", ".join(sorted(sources.get(node_id, ())))
+        self._node_catalog = nodes
+        self.focus.blockSignals(True)
+        self.focus.set_nodes(nodes.values())
+        self.focus.blockSignals(False)
+
     def apply_filters(self):
-        text, focus = self.search.text().casefold(), self.focus.currentData()
+        self.filter_timer.stop()
+        if getattr(self, "_indexed_claims", None) is not self._claims:
+            self.index_claims()
+        text, focus = self.search.text().strip().casefold(), self.focus.currentData()
+        self.hops.setEnabled(focus is not None)
         allowed = {0: {"suggested", "accepted"}, 1: {"accepted"}, 2: {"suggested"}, 3: {"rejected"},
                    4: {"suggested", "accepted", "rejected"}}[self.review_filter.currentIndex()]
-        self._visible = [c for c in self._claims if c["review_status"] in allowed and
-                         (focus is None or focus in (c["subject_id"], c["object_id"])) and
-                         (not text or text in " ".join(str(c[k]) for k in ("subject", "predicate", "object", "quote", "path", "attribution", "time_text", "attribute")).casefold())]
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(self._visible))
-        for row, claim in enumerate(self._visible):
-            for col, value in enumerate([claim["subject"], claim["predicate"], claim["object"], claim["attribute"], claim["polarity"],
-                                         claim["attribution"], claim["time_text"], claim["review_status"], Path(claim["path"]).name +
-                                         (" [imported quote]" if claim.get("imported") and not claim["source_current"] else "")]):
-                item = QTableWidgetItem(str(value))
-                item.setData(Qt.UserRole, claim["id"])
-                item.setToolTip(str(value))
-                self.table.setItem(row, col, item)
-        self.table.clearSelection()
-        self.table.blockSignals(False)
+        visible = [c for c in self._claims if c["review_status"] in allowed and
+                   (not text or text in self._search_text[c["id"]])]
+        if self._group_nodes is not None:
+            visible = [c for c in visible if c["subject_id"] in self._group_nodes and c["object_id"] in self._group_nodes]
+        if focus is not None:
+            reachable, frontier = {focus}, {focus}
+            adjacency = {}
+            for claim in visible:
+                a, b = claim["subject_id"], claim["object_id"]
+                adjacency.setdefault(a, set()).add(b)
+                adjacency.setdefault(b, set()).add(a)
+            for _ in range(self.hops.currentData()):
+                frontier = {other for node in frontier for other in adjacency.get(node, ())} - reachable
+                reachable.update(frontier)
+            visible = [c for c in visible if c["subject_id"] in reachable and c["object_id"] in reachable]
+        selected_id = self._selected["id"] if self._selected else None
+        previous_ids = tuple(c["id"] for c in self._visible)
+        self._visible = visible
+        self._matching_orphans = [node for node in self._orphan_nodes
+            if (focus is None or node["id"] == focus) and
+               (self._group_nodes is None or node["id"] in self._group_nodes) and
+               (not text or text in (node["name"] + " " + node["node_type"]).casefold())]
+        # A focused identity remains available even if all its claims are hidden.
+        if focus is not None and focus in self._node_catalog and not text:
+            if not any(node["id"] == focus for node in self._matching_orphans):
+                self._matching_orphans.append(self._node_catalog[focus])
+        self._matching_nodes = {node_id: self._node_catalog[node_id]
+            for c in visible for node_id in (c["subject_id"], c["object_id"])}
+        self._matching_nodes.update({node["id"]: node for node in self._matching_orphans})
+        self._graph_total = len(self._matching_nodes)
+        self.node_limit.blockSignals(True)
+        self.node_limit.setMaximum(max(1, self._graph_total, self.node_limit.value()))
+        self.node_limit.blockSignals(False)
+        self.back_button.setEnabled(focus is not None or self._group_nodes is not None)
+        self.table.selectionModel().blockSignals(True)
+        self.claim_model.set_claims(visible)
+        self.table.selectionModel().blockSignals(False)
         self._selected = None
         self.claim_details.clear()
         self.preview.clear()
+        self._graph_dirty = True
+        self._fit_pending = self._fit_pending or previous_ids != tuple(c["id"] for c in visible)
         self.redraw_graph()
+        if selected_id is not None:
+            self.select_claim(selected_id, switch=False)
         self.update_actions()
 
     def redraw_graph(self):
-        text, focus = self.search.text().casefold(), self.focus.currentData()
-        orphans = [node for node in self._orphan_nodes if (focus is None or node["id"] == focus) and
-                   (not text or text in node["name"].casefold() or text in node["node_type"].casefold())]
-        total = len({c[role + "_id"] for c in self._visible for role in ("subject", "object")} | {n["id"] for n in orphans})
-        self.node_limit.blockSignals(True)
-        self.node_limit.setMaximum(max(1, total, self.node_limit.value()))
-        self.node_limit.blockSignals(False)
-        n, e = self.graph.draw_claims(self._visible, self.node_limit.value(), layout=self.graph_layout_choice.currentData(), extra_nodes=orphans)
-        self.graph_status.setText(f"Showing {n} of {total} matching nodes / {e} labelled edges. {len(self._visible)} source claims in table.")
+        if self.views.currentWidget() is not self.graph.parentWidget():
+            self._graph_dirty = True
+            self.graph.cancel_pending()
+            return
+        if not self._graph_dirty:
+            return
+        self._graph_dirty = False
+        mode = self.graph_mode.currentData()
+        overview = self.focus.currentData() is None and self._group_nodes is None and (
+            mode == "groups" or mode == "auto" and self._graph_total > 1000)
+        self.canvas.setCurrentWidget(self.overview if overview else self.graph)
+        self.node_limit.setEnabled(not overview and self.thread is None)
+        self.arrange_button.setEnabled(not overview and self.thread is None)
+        if overview:
+            self.graph.cancel_pending()
+            key = (tuple((c["id"], c["subject_id"], c["object_id"]) for c in self._visible),
+                   tuple((node_id, node["name"]) for node_id, node in self._matching_nodes.items()))
+            if key != self._overview_key:
+                self.overview_model.set_groups(component_rows(self._visible, self._matching_nodes))
+                self._overview_key = key
+            self.graph_status.setText(f"Overview of {self._graph_total} matching nodes / {len(self._visible)} source claims. "
+                                      "Double-click a group, find a node above, or choose All matching nodes.")
+            return
+        self.graph_status.setText(f"Arranging {self._graph_total} matching nodes… {len(self._visible)} source claims in table.")
+        self.graph.request_claims(self._visible, self.node_limit.value(), layout=self.graph_layout_choice.currentData(),
+                                  extra_nodes=self._matching_orphans, focus_id=self.focus.currentData())
+
+    def graph_drawn(self, nodes, edges):
+        self.graph_status.setText(f"Showing {nodes} of {self._graph_total} matching nodes / {edges} labelled edges. "
+                                  f"{len(self._visible)} source claims in table." +
+                                  (f" Group: {self._group_label}." if self._group_nodes is not None else ""))
+        if self._fit_pending:
+            self.graph.fit_graph()
+            self._fit_pending = False
+
+    def graph_layout_failed(self, error):
+        self._graph_dirty = True
+        self.graph_status.setText("Could not arrange graph: " + error)
+
+    def open_group(self, index):
+        if index.isValid():
+            self._group_label, self._group_nodes, _ = self.overview_model.groups[index.row()]
+            self._fit_pending = True
+            self.apply_filters()
+
+    def focus_changed(self):
+        self._group_nodes = None
+        self._group_label = ""
+        self._fit_pending = True
+        self.apply_filters()
+
+    def clear_graph_scope(self):
+        self._group_nodes = None
+        self._group_label = ""
+        self.focus.blockSignals(True)
+        self.focus.clear()
+        self.focus.blockSignals(False)
+        self._fit_pending = True
+        self.apply_filters()
 
     def load_graph_display(self):
         saved = {}
@@ -403,52 +547,57 @@ class KnowledgeGraphPanel(QWidget):
             limit = 0
         self.node_limit.blockSignals(True)
         self.graph_layout_choice.blockSignals(True)
+        self.graph_mode.blockSignals(True)
         self.node_limit.setMaximum(max(1, limit))
         self.node_limit.setValue(limit)
         self.graph_layout_choice.setCurrentIndex(max(0, self.graph_layout_choice.findData(saved.get("layout", "connected"))))
+        self.graph_mode.setCurrentIndex(max(0, self.graph_mode.findData(saved.get("mode", "auto"))))
         self.node_limit.blockSignals(False)
         self.graph_layout_choice.blockSignals(False)
+        self.graph_mode.blockSignals(False)
 
     def save_graph_display(self):
         if self.investigation_id is not None:
             with self.db.transaction() as conn:
                 conn.execute("INSERT OR REPLACE INTO settings VALUES('knowledge_graph_view_settings',?,?)",
-                             (json.dumps({"node_limit": self.node_limit.value(), "layout": self.graph_layout_choice.currentData()}), utc_now()))
+                             (json.dumps({"node_limit": self.node_limit.value(), "layout": self.graph_layout_choice.currentData(),
+                                          "mode": self.graph_mode.currentData()}), utc_now()))
 
     def change_graph_display(self):
         self.save_graph_display()
+        self._graph_dirty = self._fit_pending = True
         self.redraw_graph()
-        self.graph.fit_graph()
 
     def change_graph_layout(self):
         self.save_graph_display()
         self.rearrange_graph()
 
     def rearrange_graph(self):
-        self.graph.positions.clear()
+        self.graph.rearrange()
+        self._graph_dirty = self._fit_pending = True
         self.redraw_graph()
-        self.graph.fit_graph()
 
     def graph_page_changed(self, index):
         if self.views.widget(index) is not self.graph.parentWidget():
+            if self.graph.cancel_pending():
+                self._graph_dirty = True
             return
         generation = self._generation
         def fit_visible_graph():
             if generation == self._generation and self.views.currentWidget() is self.graph.parentWidget():
-                # Tab activation gives the layout its actual viewport dimensions.
+                # Reuse the existing drawing and camera when switching tabs.
                 self.redraw_graph()
-                self.graph.fit_graph()
         QTimer.singleShot(0, fit_visible_graph)
 
     def focus_node(self, node_id: int):
-        index = self.focus.findData(node_id)
-        if index >= 0:
-            self.focus.setCurrentIndex(index)
+        self.focus.select_node(node_id)
 
     def select_claim(self, claim_id: int, switch: bool = True):
         for row, claim in enumerate(self._visible):
             if claim["id"] == claim_id:
                 self.table.selectRow(row)
+                if self._selected is not claim:
+                    self.preview_selection()
                 if switch:
                     self.views.setCurrentWidget(self.table)
                 break
@@ -690,12 +839,11 @@ class KnowledgeGraphPanel(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle("Merge knowledge graph nodes")
         form = QFormLayout(dialog)
-        source, target = QComboBox(), QComboBox()
-        for node in nodes:
-            label = f"{node['name']} · {node['node_type']} · #{node['id']}"
-            source.addItem(label, node["id"])
-            target.addItem(label, node["id"])
-        target.setCurrentIndex(1)
+        source, target = NodeFinder(focus=False), NodeFinder(focus=False)
+        source.set_nodes(nodes)
+        target.set_nodes(nodes)
+        source.select_node(self.focus.currentData() or nodes[0]["id"])
+        target.select_node(next(node["id"] for node in nodes if node["id"] != source.currentData()))
         info = QLabel("Merge only when the source passages establish the same identity. "
                       "All references and source-specific aliases will point to the target node. This merge persists on subsequent builds.")
         info.setWordWrap(True)
@@ -703,6 +851,12 @@ class KnowledgeGraphPanel(QWidget):
         form.addRow("Merge", source)
         form.addRow("Into", target)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        def validate_selection():
+            buttons.button(QDialogButtonBox.Ok).setEnabled(source.currentData() is not None and
+                target.currentData() is not None and source.currentData() != target.currentData())
+        source.changed.connect(validate_selection)
+        target.changed.connect(validate_selection)
+        validate_selection()
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
@@ -720,16 +874,17 @@ class KnowledgeGraphPanel(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle("Correct knowledge graph node")
         form = QFormLayout(dialog)
-        choice, node_type, name = QComboBox(), QComboBox(), QLineEdit()
+        choice, node_type, name = NodeFinder(focus=False), QComboBox(), QLineEdit()
         node_type.addItems(list(NODE_TYPES))
-        for node in nodes:
-            choice.addItem(f"{node['name']} · {node['node_type']} · #{node['id']}", node["id"])
-        def populate(index):
-            if 0 <= index < len(nodes):
-                name.setText(nodes[index]["name"])
-                node_type.setCurrentText(nodes[index]["node_type"])
-        choice.currentIndexChanged.connect(populate)
-        populate(0)
+        choice.set_nodes(nodes)
+        def populate():
+            node = choice.nodes.get(choice.currentData())
+            name.setText(node["name"] if node else "")
+            if node:
+                node_type.setCurrentText(node["node_type"])
+        choice.changed.connect(populate)
+        choice.select_node(self.focus.currentData() or (nodes[0]["id"] if nodes else None))
+        populate()
         form.addRow("Node", choice)
         form.addRow("Canonical name", name)
         form.addRow("Type", node_type)
@@ -737,6 +892,11 @@ class KnowledgeGraphPanel(QWidget):
         info.setWordWrap(True)
         form.addRow(info)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        def validate_selection():
+            buttons.button(QDialogButtonBox.Ok).setEnabled(choice.currentData() is not None and bool(name.text().strip()))
+        choice.changed.connect(validate_selection)
+        name.textChanged.connect(validate_selection)
+        validate_selection()
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
@@ -793,8 +953,11 @@ class KnowledgeGraphPanel(QWidget):
         self.build_button.setEnabled(loaded and not busy and any(not i.isHidden() for i in self.documents.selectedItems()))
         self.stop_button.setEnabled(busy)
         for control in (self.model, self.refresh_models_button, self.settings_button, self.force, self.documents,
-                        self.node_limit, self.graph_layout_choice, self.arrange_button):
+                        self.graph_mode, self.graph_layout_choice):
             control.setEnabled(not busy)
+        overview = not self.overview.isHidden()
+        self.node_limit.setEnabled(not busy and not overview)
+        self.arrange_button.setEnabled(not busy and not overview)
         for button in (self.accept_button, self.reject_button, self.reset_button, self.edit_button):
             button.setEnabled(loaded and self._selected is not None and not busy)
         has_nodes = bool(self._claims or self._orphan_nodes)
@@ -808,5 +971,8 @@ class KnowledgeGraphPanel(QWidget):
         if self.thread is not None:
             self.stop()
             return False
+        self.filter_timer.stop()
+        self.focus.timer.stop()
+        self.graph.cancel_pending()
         self.preview.source_view.clear()
         return True

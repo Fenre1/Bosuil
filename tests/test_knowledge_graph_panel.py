@@ -16,8 +16,8 @@ from investigation_rag.knowledge_graph import KGSettings, KGStore
 
 
 @pytest.fixture
-def panel(tmp_path):
-    app = QApplication.instance() or QApplication([])
+def panel(tmp_path, graph_app):
+    app = graph_app
     db = SQLiteDB(tmp_path / "panel.sqlite3")
     db.initialize()
     inv = db.create_investigation("Test", [], "")
@@ -38,10 +38,20 @@ def panel(tmp_path):
     panel.set_investigation_id(inv)
     panel.resize(1400, 820)
     panel.show()
+    panel.views.setCurrentWidget(panel.graph.parentWidget())
     app.processEvents()
     yield panel, app
     panel.shutdown()
     panel.close()
+    # Let cancellation/queued results settle before deleting the view and DB.
+    from time import monotonic
+    from PyQt5.QtTest import QTest
+    deadline = monotonic() + 10
+    while panel.graph._task is not None and monotonic() < deadline:
+        QTest.qWait(10)
+    assert panel.graph._task is None
+    panel.deleteLater()
+    app.processEvents()
 
 
 def test_independent_graph_selection_evidence_and_review(panel):
@@ -52,7 +62,7 @@ def test_independent_graph_selection_evidence_and_review(panel):
     assert not widget.build_button.isEnabled()
     widget.documents.item(0).setSelected(True)
     assert widget.build_button.isEnabled()
-    assert widget.table.rowCount() == 1
+    assert widget.claim_model.rowCount() == 1
     assert len([i for i in widget.graph.scene().items() if isinstance(i, KGNodeItem)]) == 2
     edges = [i for i in widget.graph.scene().items() if isinstance(i, KGEdgeItem)]
     assert len(edges) == 1
@@ -60,12 +70,12 @@ def test_independent_graph_selection_evidence_and_review(panel):
     assert "Alice works for Acme." in widget.claim_details.toPlainText()
     assert "Alice works for Acme." in widget.preview.toPlainText()
     widget.reject_button.click()
-    assert widget.table.rowCount() == 0
+    assert widget.claim_model.rowCount() == 0
     widget.review_filter.setCurrentIndex(3)
-    assert widget.table.rowCount() == 1
+    assert widget.claim_model.rowCount() == 1
     widget.table.selectRow(0)
     widget.reset_button.click()
-    assert widget.table.rowCount() == 0
+    assert widget.claim_model.rowCount() == 0
 
 
 def test_saved_token_default_is_upgraded_when_opening_investigation(panel):
@@ -84,10 +94,12 @@ def test_saved_token_default_is_upgraded_when_opening_investigation(panel):
 def test_filter_and_focus_preserve_complete_relationship_table(panel):
     widget, app = panel
     widget.search.setText("unmentioned")
-    assert widget.table.rowCount() == 0
+    wait_for_search(widget)
+    assert widget.claim_model.rowCount() == 0
     widget.search.clear()
+    wait_for_search(widget)
     widget.focus_node(widget._claims[0]["subject_id"])
-    assert widget.table.rowCount() == 1
+    assert widget.claim_model.rowCount() == 1
     widget.select_claim(widget._claims[0]["id"])
     assert widget.accept_button.isEnabled()
 
@@ -100,7 +112,7 @@ def test_workspace_change_drops_old_results_and_ignores_late_signals(panel, tmp_
     inv = other.create_investigation("Other", [], "")
     widget.set_data_sources(widget.config, other)
     widget.set_investigation_id(inv)
-    assert widget.table.rowCount() == 0
+    assert widget.claim_model.rowCount() == 0
     assert widget.documents.count() == 0
     widget.apply_progress(old_generation, "Old workspace result")
     assert "Old workspace" not in widget.log.toPlainText()
@@ -211,11 +223,14 @@ def test_literal_properties_remain_distinct_in_table_graph_and_export(panel, tmp
                "chunk_id": "c", "quote": f"Bridge C has a {name} of 15 m.", "polarity": "affirmed", "attribution": "", "time_text": "", "attribute": name} for name in ("height", "width")]
     widget.store.save_batch(widget.investigation_id, run, "measurements", window, claims, settings, "", "", {})
     widget.reload_claims()
-    assert widget.table.rowCount() == 2
-    assert {widget.table.item(i, 3).text() for i in range(2)} == {"height", "width"}
+    assert widget.claim_model.rowCount() == 2
+    assert {widget.claim_model.index(i, 3).data() for i in range(2)} == {"height", "width"}
+    widget.views.setCurrentWidget(widget.graph.parentWidget())
+    app.processEvents()
     assert len([i for i in widget.graph.scene().items() if isinstance(i, KGEdgeItem)]) == 2
     widget.search.setText("height")
-    assert widget.table.rowCount() == 1
+    wait_for_search(widget)
+    assert widget.claim_model.rowCount() == 1
     widget.select_claim(widget._visible[0]["id"])
     assert "Property: height" in widget.claim_details.toPlainText()
     path = tmp_path / "literal-graph.json"
@@ -231,9 +246,9 @@ def test_display_limit_all_option_layout_and_preferences(panel):
     widget._claims = [{**widget._claims[0], **claim} for claim in claims(80)]
     widget.apply_filters()
     assert widget.node_limit.value() == 0 and "81 of 81" in widget.graph_status.text()
-    assert widget.table.rowCount() == 80
+    assert widget.claim_model.rowCount() == 80
     widget.node_limit.setValue(12)
-    assert "12 of 81" in widget.graph_status.text() and widget.table.rowCount() == 80
+    assert "12 of 81" in widget.graph_status.text() and widget.claim_model.rowCount() == 80
     widget.node_limit.setValue(0)
     assert "81 of 81" in widget.graph_status.text()
     node = next(i for i in widget.graph.scene().items() if isinstance(i, KGNodeItem))
@@ -244,6 +259,7 @@ def test_display_limit_all_option_layout_and_preferences(panel):
     widget.graph_layout_choice.setCurrentIndex(1)
     widget.node_limit.setValue(70)
     widget.set_investigation_id(widget.investigation_id)
+    app.processEvents()
     assert widget.node_limit.value() == 70 and widget.graph_layout_choice.currentData() == "grid"
 
 
@@ -277,17 +293,17 @@ def test_import_worker_shows_unlinked_quote_and_needs_no_model(panel, tmp_path, 
     assert not widget.import_button.isEnabled()
     wait_for_worker(widget, app)
     assert widget.import_button.isEnabled() and "Imported 2 new nodes and 1 new claims" in widget.status.text()
-    assert widget.table.rowCount() == 2
+    assert widget.claim_model.rowCount() == 2
     imported = next(c for c in widget._claims if c["imported"])
     widget.select_claim(imported["id"])
     assert "Imported quote" in widget.claim_details.toPlainText()
     assert "Alice works for Acme." in widget.preview.toPlainText()
     assert not widget.preview.source_button.isEnabled()
     widget.reject_button.click()
-    assert widget.table.rowCount() == 1
+    assert widget.claim_model.rowCount() == 1
     widget.import_button.click()
     wait_for_worker(widget, app)
-    assert len(widget._claims) == 2 and widget.table.rowCount() == 1
+    assert len(widget._claims) == 2 and widget.claim_model.rowCount() == 1
     assert next(c for c in widget._claims if c["imported"])["review_status"] == "rejected"
 
 
@@ -301,3 +317,205 @@ def test_invalid_import_restores_controls_and_keeps_graph(panel, tmp_path, monke
     wait_for_worker(widget, app)
     assert "Choose a Bosuil knowledge graph" in widget.status.text()
     assert widget.import_button.isEnabled() and len(widget._claims) == 1
+
+
+def wait_for_search(widget):
+    from PyQt5.QtTest import QTest
+    QTest.qWait(widget.filter_timer.interval() + 40)
+
+
+def test_large_graph_overview_search_group_focus_and_full_render(panel):
+    from time import monotonic
+    from PyQt5.QtTest import QTest
+    from investigation_rag.gui.knowledge_graph_batch import GraphBatchItem
+    widget, app = panel
+    base = widget._claims[0]
+    widget.views.setCurrentIndex(0)
+    widget.graph.reset_graph()
+    widget._claims = [{**base, "id": i + 1, "subject_id": 2 * i, "object_id": 2 * i + 1,
+                       "subject": f"Person {i}", "object": f"Organization {i}"} for i in range(9600)]
+    widget._orphan_nodes = [{"id": i, "name": f"Isolated {i}", "node_type": "concept"} for i in range(19200, 25000)]
+    widget.apply_filters()
+    assert widget.claim_model.rowCount() == 9600
+    assert not widget.graph.scene().items()  # Hidden graph is not built.
+    assert widget.focus.results.rowCount() == 0
+    widget.focus.search.setText("Person")
+    widget.focus.find_matches()
+    assert widget.focus.results.rowCount() == 30
+    assert "9600 matches" in widget.focus.status.text()
+    widget.focus.search.clear()
+    widget.views.setCurrentWidget(widget.graph.parentWidget())
+    app.processEvents()
+    assert widget.overview.isVisible() and not widget.graph.isVisible()
+    assert widget.overview_model.rowCount() == 9601
+    assert widget.overview_model.groups[-1][0] == "Isolated nodes"
+    assert len(widget.overview_model.groups[-1][1]) == 5800
+    widget.open_group(widget.overview_model.index(0, 0))
+    assert widget.graph.isVisible() and widget.claim_model.rowCount() == 1
+    assert "2 of 2" in widget.graph_status.text()
+    widget.clear_graph_scope()
+    assert widget.overview.isVisible() and widget.claim_model.rowCount() == 9600
+    widget.graph_mode.setCurrentIndex(widget.graph_mode.findData("all"))
+    deadline = monotonic() + 10
+    while widget.graph._task is not None and monotonic() < deadline:
+        QTest.qWait(10)
+    assert widget.graph._task is None
+    assert "25000 of 25000" in widget.graph_status.text()
+    batch = widget.graph.scene().items()[0]
+    assert isinstance(batch, GraphBatchItem) and len(widget.graph.scene().items()) == 1
+    # Click an isolated identity in the batched graph and clear back to the full scope.
+    widget.graph.resetTransform()
+    widget.graph.centerOn(batch.locations[24999])
+    app.processEvents()
+    QTest.mouseClick(widget.graph.viewport(), Qt.LeftButton, pos=widget.graph.mapFromScene(batch.locations[24999]))
+    app.processEvents()
+    assert widget.focus.currentData() == 24999
+    assert widget.claim_model.rowCount() == 0
+    assert "1 of 1" in widget.graph_status.text()
+    widget.clear_graph_scope()
+    assert widget.claim_model.rowCount() == 9600
+
+
+def test_search_is_debounced_and_hidden_graph_waits_until_opened(panel, monkeypatch):
+    from PyQt5.QtTest import QSignalSpy, QTest
+    widget, app = panel
+    widget.views.setCurrentIndex(0)
+    calls = []
+    original = widget.graph.request_claims
+    monkeypatch.setattr(widget.graph, "request_claims", lambda *args, **kwargs: (calls.append(1), original(*args, **kwargs)))
+    changes = QSignalSpy(widget.claim_model.modelReset)
+    for text in ("not", "not present", "missing"):
+        widget.search.setText(text)
+    assert widget.claim_model.rowCount() == 1
+    QTest.qWait(260)
+    assert widget.claim_model.rowCount() == 0 and len(changes) == 1
+    assert not calls
+    widget.views.setCurrentWidget(widget.graph.parentWidget())
+    app.processEvents()
+    assert len(calls) == 1 and "0 of 0" in widget.graph_status.text()
+    widget.views.setCurrentIndex(0)
+    widget.views.setCurrentWidget(widget.graph.parentWidget())
+    app.processEvents()
+    assert len(calls) == 1  # Tab switches preserve an unchanged scene/camera.
+
+
+def test_two_hop_focus_respects_filters_limits_and_selected_evidence(panel):
+    widget, app = panel
+    base = widget._claims[0]
+    widget._claims = [{**base, "id": i + 1, "subject_id": i, "object_id": i + 1,
+                       "subject": f"Node {i}", "object": f"Node {i + 1}"} for i in range(4)]
+    widget.apply_filters()
+    widget.focus_node(0)
+    assert [c["id"] for c in widget._visible] == [1]
+    widget.hops.setCurrentIndex(1)
+    assert [c["id"] for c in widget._visible] == [1, 2]
+    widget.select_claim(1, switch=False)
+    widget.apply_filters()
+    assert widget._selected["id"] == 1 and "Alice works for Acme." in widget.claim_details.toPlainText()
+    widget.focus_node(2)
+    widget.node_limit.setValue(1)
+    assert widget.claim_model.rowCount() == 4  # Visual limit never truncates the table.
+    assert [item.node_id for item in widget.graph.scene().items() if isinstance(item, KGNodeItem)] == [2]
+    widget._claims[1]["review_status"] = "rejected"
+    widget.focus_node(0)
+    assert [c["id"] for c in widget._visible] == [1]  # Cannot traverse a hidden relationship.
+    widget.clear_graph_scope()
+    assert widget.focus.currentData() is None and not widget.hops.isEnabled()
+
+
+def test_node_finder_keyboard_selection_duplicate_names_and_case_switch(panel):
+    from PyQt5.QtTest import QTest
+    widget, app = panel
+    base = widget._claims[0]
+    widget._claims = [base, {**base, "id": 900, "subject_id": 901, "object_id": 902, "path": "other-source.txt"}]
+    widget.apply_filters()
+    finder = widget.focus
+    finder.search.setFocus()
+    QTest.keyClicks(finder.search, "alice")
+    QTest.qWait(260)
+    assert finder.results.rowCount() == 2
+    labels = [finder.results.index(i, 0).data() for i in range(2)]
+    assert any("other-source.txt" in label for label in labels) and any("sample.txt" in label for label in labels)
+    finder.completer.popup().setCurrentIndex(finder.completer.completionModel().index(0, 0))
+    expected_id = finder.completer.popup().currentIndex().data(Qt.UserRole)
+    QTest.keyClick(finder.search, Qt.Key_Return)
+    app.processEvents()
+    assert finder.currentData() == expected_id
+    assert widget.claim_model.rowCount() == 1
+    finder.clear_button.click()
+    assert widget.claim_model.rowCount() == 2
+    # A pending query cannot repopulate the old case's result popup.
+    QTest.keyClicks(finder.search, "alice")
+    widget.set_investigation_id(None)
+    QTest.qWait(260)
+    assert finder.currentData() is None and finder.results.rowCount() == 0
+
+
+def test_leaving_and_reopening_graph_during_layout_resumes_latest_draw(panel, monkeypatch):
+    from threading import Event
+    from time import monotonic
+    from PyQt5.QtTest import QTest
+    import investigation_rag.gui.knowledge_graph_view as module
+    from test_knowledge_graph_layout import claims
+    widget, app = panel
+    started, release = Event(), Event()
+    original = module.graph_positions
+    def delayed(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(module, "graph_positions", delayed)
+    widget._claims = [{**widget._claims[0], **claim} for claim in claims(1100)]
+    widget.apply_filters()
+    try:
+        widget.graph_mode.setCurrentIndex(widget.graph_mode.findData("all"))
+        deadline = monotonic() + 5
+        while not started.is_set() and monotonic() < deadline:
+            QTest.qWait(10)
+        assert started.is_set()
+        widget.views.setCurrentIndex(0)
+        assert widget._graph_dirty and widget.graph._request is None
+        widget.views.setCurrentWidget(widget.graph.parentWidget())
+        app.processEvents()
+    finally:
+        release.set()
+    deadline = monotonic() + 5
+    while widget.graph._task is not None and monotonic() < deadline:
+        QTest.qWait(10)
+    assert "1101 of 1101" in widget.graph_status.text()
+
+
+def test_edit_and_merge_dialogs_use_searchable_identities_and_validate_selection(panel, monkeypatch):
+    from PyQt5.QtWidgets import QDialog, QDialogButtonBox, QLineEdit
+    from investigation_rag.gui.knowledge_graph_models import NodeFinder
+    widget, app = panel
+    node_id = widget._claims[0]["subject_id"]
+    widget.focus_node(node_id)
+    def edit(dialog):
+        finder = dialog.findChildren(NodeFinder)[0]
+        buttons = dialog.findChild(QDialogButtonBox)
+        assert finder.currentData() == node_id
+        finder.clear()
+        assert not buttons.button(QDialogButtonBox.Ok).isEnabled()
+        finder.select_node(node_id)
+        name = next(field for field in dialog.findChildren(QLineEdit) if field is not finder.search)
+        name.setText("Alice Smith")
+        assert buttons.button(QDialogButtonBox.Ok).isEnabled()
+        return QDialog.Accepted
+    monkeypatch.setattr(QDialog, "exec_", edit)
+    widget.edit_node()
+    assert widget._claims[0]["subject"] == "Alice Smith"
+    assert widget.focus.currentData() == node_id
+    def merge(dialog):
+        source, target = dialog.findChildren(NodeFinder)
+        buttons = dialog.findChild(QDialogButtonBox)
+        assert source.currentData() == node_id
+        assert buttons.button(QDialogButtonBox.Ok).isEnabled()
+        target.select_node(node_id)
+        assert not buttons.button(QDialogButtonBox.Ok).isEnabled()
+        target.clear()
+        assert not buttons.button(QDialogButtonBox.Ok).isEnabled()
+        return QDialog.Rejected
+    monkeypatch.setattr(QDialog, "exec_", merge)
+    widget.merge_nodes()
+    assert len(widget.store.nodes(widget.investigation_id)) == 2
