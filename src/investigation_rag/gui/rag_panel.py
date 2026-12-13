@@ -35,7 +35,8 @@ from investigation_rag.gui.file_type_scope import FileTypeScope
 from investigation_rag.gui.folder_scope import FolderScope
 from investigation_rag.gui.chunk_preview import ChunkPreview
 from investigation_rag.rag.prompt_builder import ConversationTurn
-from investigation_rag.rag.runner import LEDGER_PROFILE_NAMES, RagRunner
+from investigation_rag.rag.runner import RagRunner
+from investigation_rag.retrieval.profiles import LEDGER_PROFILE_NAMES, PROFILE_LABELS
 from investigation_rag.retrieval.ranking import SearchResult, result_location_label
 from investigation_rag.rag.strict_answering import (
     ANSWER_STYLE_BOTH,
@@ -49,6 +50,14 @@ from investigation_rag.utils.windows_open import open_containing_folder, open_fi
 CITATION_REF_RE = re.compile(r"\[(\d+)\]")
 LEDGER_REF_RE = re.compile(r"\[E(\d+)\]", re.IGNORECASE)
 DEFAULT_ANSWER_MODEL = "qwen3.6:latest"
+
+
+def _attributed_claim(entry: dict[str, object]) -> str:
+    lines = [str(entry.get("claim", "")).strip()]
+    for key, label in (("actor", "Actor"), ("reported_by", "Reported by")):
+        if entry.get(key):
+            lines.append(f"{label}: {entry[key]}")
+    return "\n".join(lines)
 
 
 @dataclass
@@ -243,11 +252,8 @@ class RagPanel(QWidget):
         self.save_button.clicked.connect(self.save_conversation_pdf)
         self.profile_combo = QComboBox()
         self.profile_combo.setMinimumWidth(190)
-        self.profile_combo.addItem("Standard retrieval", "standard")
-        self.profile_combo.addItem("Deep retrieval", "deep")
-        self.profile_combo.addItem("Evidence ledger RAG", "ledger")
-        self.profile_combo.addItem("Hyde", "hyde")
-        self.profile_combo.addItem("Legacy retrieval", "legacy")
+        for key, label in PROFILE_LABELS.items():
+            self.profile_combo.addItem(label, key)
         self.answer_style_combo = QComboBox()
         self.answer_style_combo.setMinimumWidth(150)
         self.answer_style_combo.addItem("Strict answer", ANSWER_STYLE_STRICT)
@@ -838,7 +844,7 @@ class RagPanel(QWidget):
             return f'<div class="citations"><div class="citation-title">Evidence ledger</div><p>{message}</p></div>'
         rows = []
         for index, entry in enumerate(ledger, start=1):
-            claim = html.escape(str(entry.get("claim", "")))
+            claim = html.escape(_attributed_claim(entry)).replace("\n", "<br>")
             support_type = html.escape(str(entry.get("support_type", "")))
             confidence = html.escape(str(entry.get("confidence", "")))
             chunk_id = html.escape(str(entry.get("source_chunk_id", "")))
@@ -913,7 +919,7 @@ class RagPanel(QWidget):
             self.ledger_table.setRowCount(len(rows))
             self.ledger_table.clearSelection()
             for row, entry in enumerate(rows):
-                claim = str(entry.get("claim", "")).strip()
+                claim = _attributed_claim(entry)
                 source = str(entry.get("source_path", "")).strip()
                 location = str(entry.get("source_location", "")).strip()
                 relevance = str(entry.get("why_relevant", "")).strip()

@@ -1,7 +1,6 @@
 from investigation_rag.retrieval.hyde import (
     HYDE_PREFERRED_MODEL,
     HYDE_TOP_CHUNKS_PER_DOCUMENT,
-    HYDE_VECTOR_CANDIDATES_PER_DOCUMENT,
     HydeSearcher,
     build_hyde_document_prompt,
     choose_hyde_model,
@@ -31,7 +30,7 @@ def test_build_hyde_document_prompt_uses_register_and_question():
     assert "Uuser question: Where was the package delivered?" in prompt
 
 
-def test_hyde_search_generates_four_documents_and_reranks_each_one():
+def test_hyde_search_uses_vector_order_for_each_of_four_documents():
     fake_documents = [
         "Fake report paragraph.",
         "Fake witness interview paragraph.",
@@ -40,18 +39,16 @@ def test_hyde_search_generates_four_documents_and_reranks_each_one():
     ]
     llm = FakeLLM(fake_documents)
     vector = FakeVectorSearcher()
-    reranker = FakeReranker()
-    searcher = HydeSearcher(vector, llm, reranker=reranker)
+    searcher = HydeSearcher(vector, llm)
 
     results = searcher.search(1, "When did the payment arrive?", folder_paths=["C:/case"], source_types=["pdf"])
 
     assert [prompt.count("Uuser question: When did the payment arrive?") for prompt in llm.prompts] == [1, 1, 1, 1]
     assert vector.embedding_texts == fake_documents
-    assert vector.limits == [HYDE_VECTOR_CANDIDATES_PER_DOCUMENT] * 4
+    assert vector.limits == [HYDE_TOP_CHUNKS_PER_DOCUMENT] * 4
     assert vector.folder_paths == [["C:/case"]] * 4
     assert vector.source_types == [["pdf"]] * 4
-    assert [call[0] for call in reranker.calls] == fake_documents
-    assert [call[1] for call in reranker.calls] == [HYDE_TOP_CHUNKS_PER_DOCUMENT] * 4
+    assert [r.chunk_id for r in results[:3]] == ["1-1", "1-2", "1-3"]
     assert len(results) == 80
     assert results[0].retrieval_source == "hyde-vector"
     assert results[0].retrieval_queries == ("Hyde register: ordinary language report",)
@@ -59,7 +56,6 @@ def test_hyde_search_generates_four_documents_and_reranks_each_one():
     assert [step.label for step in searcher.last_timing_steps] == [
         "Hyde document generation",
         "Hyde vector retrieval (4 documents)",
-        "Hyde rerank (4 documents)",
         "Hyde result merge",
         "Retrieval total",
     ]
@@ -97,15 +93,6 @@ class FakeVectorSearcher:
         self.source_types.append(source_types)
         prefix = len(self.embedding_texts)
         return [result(f"{prefix}-{index}") for index in range(1, limit + 1)]
-
-
-class FakeReranker:
-    def __init__(self):
-        self.calls = []
-
-    def rerank(self, query, results, limit):
-        self.calls.append((query, limit, [item.chunk_id for item in results]))
-        return results[:limit]
 
 
 class FakeClient:

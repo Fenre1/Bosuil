@@ -9,7 +9,6 @@ from investigation_rag.retrieval.fusion import reciprocal_rank_fusion
 from investigation_rag.retrieval.keyword_search import KeywordSearcher
 from investigation_rag.retrieval.profiles import RetrievalProfile, STANDARD_PROFILE
 from investigation_rag.retrieval.ranking import SearchResult
-from investigation_rag.retrieval.reranking import LexicalReranker, Reranker
 from investigation_rag.retrieval.vector_search import VectorSearcher
 from investigation_rag.utils.timing import TimingStep
 
@@ -21,14 +20,12 @@ class RetrievalPipeline:
         vector: VectorSearcher | None,
         db: SQLiteDB,
         profile: RetrievalProfile = STANDARD_PROFILE,
-        reranker: Reranker | None = None,
         query_expander: object | None = None,
     ):
         self.keyword = keyword
         self.vector = vector
         self.db = db
         self.profile = profile
-        self.reranker = reranker or LexicalReranker()
         self.query_expander = query_expander
         self.final_answer_chunks = profile.final_answer_chunks
         self.last_timing_steps: list[TimingStep] = []
@@ -114,10 +111,7 @@ class RetrievalPipeline:
             self.last_timing_steps = timings
             return []
 
-        started = perf_counter()
-        reranked = self.reranker.rerank(query, fused[: self.profile.rerank_candidates], self.profile.rerank_candidates)
-        timings.append(TimingStep("Rerank", perf_counter() - started))
-        selected = reranked[:final_limit]
+        selected = fused[:final_limit]
 
         if self.profile.context_expansion_enabled:
             started = perf_counter()

@@ -52,12 +52,10 @@ class AppConfig:
     rag_keyword_candidates: int
     rag_vector_candidates: int
     rag_fusion_candidates: int
-    rag_rerank_candidates: int
     rag_final_answer_chunks: int
     rag_deep_keyword_candidates: int
     rag_deep_vector_candidates: int
     rag_deep_fusion_candidates: int
-    rag_deep_rerank_candidates: int
     rag_deep_final_answer_chunks: int
     gui_lazy_load_file_chunk_text: bool
     pdf_chunk_soft_min_chars: int = 1200
@@ -70,6 +68,8 @@ class AppConfig:
     entity_num_ctx: int = 131_072
     entity_output_tokens: int = 8_192
     fact_ledger_output_tokens: int = 16_384
+    metadata_llm_model: str = ""
+    metadata_num_ctx: int = 16_384
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -89,6 +89,8 @@ class AppConfig:
             ollama_num_ctx=_positive_int_env("OLLAMA_NUM_CTX", 0),
             ollama_embed_num_ctx=_positive_int_env("OLLAMA_EMBED_NUM_CTX", 0),
             ollama_llm_model=os.getenv("OLLAMA_LLM_MODEL", "").strip(),
+            metadata_llm_model=os.getenv("METADATA_LLM_MODEL", "").strip(),
+            metadata_num_ctx=_positive_int_env("METADATA_NUM_CTX", 16_384),
             ollama_embed_model=os.getenv("OLLAMA_EMBED_MODEL", "").strip(),
             ollama_embed_query_instruction=os.getenv(
                 "OLLAMA_EMBED_QUERY_INSTRUCTION",
@@ -100,12 +102,10 @@ class AppConfig:
             rag_keyword_candidates=_int_env("RAG_KEYWORD_CANDIDATES", 64),
             rag_vector_candidates=_int_env("RAG_VECTOR_CANDIDATES", 64),
             rag_fusion_candidates=_int_env("RAG_FUSION_CANDIDATES", 80),
-            rag_rerank_candidates=_int_env("RAG_RERANK_CANDIDATES", 80),
             rag_final_answer_chunks=_int_env("RAG_FINAL_ANSWER_CHUNKS", 8),
             rag_deep_keyword_candidates=_int_env("RAG_DEEP_KEYWORD_CANDIDATES", 150),
             rag_deep_vector_candidates=_int_env("RAG_DEEP_VECTOR_CANDIDATES", 150),
             rag_deep_fusion_candidates=_int_env("RAG_DEEP_FUSION_CANDIDATES", 200),
-            rag_deep_rerank_candidates=_int_env("RAG_DEEP_RERANK_CANDIDATES", 200),
             rag_deep_final_answer_chunks=_int_env("RAG_DEEP_FINAL_ANSWER_CHUNKS", 12),
             gui_lazy_load_file_chunk_text=_bool_env("GUI_LAZY_LOAD_FILE_CHUNK_TEXT", True),
             pdf_chunk_soft_min_chars=_int_env("RAG_PDF_CHUNK_SOFT_MIN_CHARS", 1200),

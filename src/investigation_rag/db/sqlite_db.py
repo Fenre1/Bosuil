@@ -939,9 +939,11 @@ class SQLiteDB:
                 [str(path), *metadata_params, utc_now(), file_id],
             )
             self._update_fts_paths(conn, rowids, path)
+            conn.execute("UPDATE document_sections SET path=? WHERE file_id=?", (str(path), file_id))
 
     def set_chunks_inactive_for_file(self, file_id: int) -> None:
         with self.transaction() as conn:
+            conn.execute("DELETE FROM document_sections WHERE file_id=?", (file_id,))
             rowids = self._active_chunk_rowids_for_file(conn, file_id)
             conn.execute(
                 "UPDATE chunks SET is_active = 0, updated_at = ? WHERE file_id = ? AND is_active = 1",
@@ -1168,6 +1170,17 @@ class SQLiteDB:
                 "SELECT * FROM chunks WHERE file_id = ? AND is_active = 1 ORDER BY chunk_index",
                 (file_id,),
             ).fetchall()
+
+    def document_metadata_for_file(self, file_id: int) -> list[tuple[int, dict]]:
+        # Keep the file tree lazy. Avoid loading evidence text, HTML or layout spans.
+        with self.connection() as conn:
+            rows = conn.execute(
+                """SELECT chunk_index, json_remove(metadata_json, '$.display_html',
+                       '$.source_spans', '$.embedding_context', '$.overlap_text')
+                   FROM chunks WHERE file_id=? AND is_active=1 ORDER BY chunk_index""",
+                (file_id,),
+            )
+            return [(row[0], json.loads(row[1])) for row in rows]
 
     def active_chunk_summaries_for_file(self, file_id: int) -> list[sqlite3.Row]:
         with self.connection() as conn:
@@ -1465,6 +1478,52 @@ class SQLiteDB:
                 ],
             )
 
+    def section_candidates(
+        self, investigation_id: int, fts_query: str, embedding_model: str,
+        folder_paths: list[str] | None, source_types: list[str] | None,
+    ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+        """Return ordered keyword hits and in-scope vectors for a compact section index."""
+        if folder_paths == [] or source_types == []:
+            return [], []
+        filters = ["c.investigation_id=?", "c.is_active=1", "f.status='active'"]
+        params: list[Any] = [investigation_id]
+        if folder_paths is not None:
+            clause, values = self._folder_scope_sql(folder_paths, alias="f")
+            filters.append(f"({clause})")
+            params.extend(values)
+        if source_types is not None:
+            clause, values = self._source_type_scope_sql(source_types, alias="c")
+            filters.append(f"({clause})")
+            params.extend(values)
+        source = """FROM document_sections s JOIN chunks c ON c.id=s.anchor_id
+                    JOIN files f ON f.id=s.file_id"""
+        scope = " AND ".join(filters)
+        with self.connection() as conn:
+            keyword = conn.execute(
+                f"""SELECT s.id,s.chunk_ids {source} JOIN sections_fts ON sections_fts.rowid=s.id
+                    WHERE {scope} AND sections_fts MATCH ?
+                    ORDER BY bm25(sections_fts,1.0,0.25),s.id LIMIT 64""",
+                [*params, fts_query],
+            ).fetchall() if fts_query else []
+            semantic = conn.execute(
+                f"""SELECT s.id,s.chunk_ids,s.vector {source}
+                    WHERE {scope} AND s.embedding_model=? AND s.vector IS NOT NULL""",
+                [*params, embedding_model],
+            ).fetchall() if embedding_model else []
+        return keyword, semantic
+
+    def keyword_order_in_sections(self, fts_query: str, chunk_ids: list[str]) -> list[str]:
+        if not chunk_ids or not fts_query:
+            return []
+        placeholders = ",".join("?" for _ in chunk_ids)
+        with self.connection() as conn:
+            return [row[0] for row in conn.execute(
+                f"""SELECT c.id FROM chunks c JOIN chunks_fts ON chunks_fts.rowid=c.fts_rowid
+                    WHERE chunks_fts MATCH ? AND c.id IN ({placeholders})
+                    ORDER BY bm25(chunks_fts,1.0,0.25),c.chunk_index""",
+                [fts_query, *chunk_ids],
+            )]
+
     def keyword_search(
         self,
         investigation_id: int,
@@ -1493,7 +1552,7 @@ class SQLiteDB:
                     params.append(limit)
                 return conn.execute(
                     f"""
-                    SELECT c.*, bm25(chunks_fts) AS rank
+                    SELECT c.*, bm25(chunks_fts, 1.0, 0.25) AS rank
                     FROM chunks_fts
                     JOIN chunks c ON c.fts_rowid = chunks_fts.rowid
                     JOIN files f ON f.id = c.file_id
@@ -1688,6 +1747,7 @@ class SQLiteDB:
                     (new_path, Path(new_path).name, new_path, now, file_id),
                 )
                 self._update_fts_paths(conn, rowids, new_path)
+                conn.execute("UPDATE document_sections SET path=? WHERE file_id=?", (new_path, file_id))
                 status = "resolved"
             else:
                 raise ValueError(f"Unknown action {action}")

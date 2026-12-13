@@ -7,7 +7,6 @@ from typing import Any
 
 from investigation_rag.rag.ollama_llm import OllamaLLM
 from investigation_rag.retrieval.ranking import SearchResult
-from investigation_rag.retrieval.reranking import LexicalReranker, Reranker
 from investigation_rag.retrieval.vector_search import VectorSearcher
 from investigation_rag.utils.timing import TimingStep
 
@@ -19,7 +18,6 @@ HYDE_REGISTERS = (
     "government document",
     "log file",
 )
-HYDE_VECTOR_CANDIDATES_PER_DOCUMENT = 80
 HYDE_TOP_CHUNKS_PER_DOCUMENT = 20
 HYDE_FINAL_CHUNK_LIMIT = len(HYDE_REGISTERS) * HYDE_TOP_CHUNKS_PER_DOCUMENT
 HYDE_LEDGER_BATCH_SIZE = 8
@@ -30,16 +28,12 @@ class HydeSearcher:
         self,
         vector: VectorSearcher,
         llm: OllamaLLM,
-        reranker: Reranker | None = None,
         registers: tuple[str, ...] = HYDE_REGISTERS,
-        vector_candidates_per_document: int = HYDE_VECTOR_CANDIDATES_PER_DOCUMENT,
         top_chunks_per_document: int = HYDE_TOP_CHUNKS_PER_DOCUMENT,
     ):
         self.vector = vector
         self.llm = llm
-        self.reranker = reranker or LexicalReranker()
         self.registers = registers
-        self.vector_candidates_per_document = vector_candidates_per_document
         self.top_chunks_per_document = top_chunks_per_document
         self.final_answer_chunks = len(registers) * top_chunks_per_document
         self.last_timing_steps: list[TimingStep] = []
@@ -67,29 +61,18 @@ class HydeSearcher:
 
         per_document_hits: list[SearchResult] = []
         vector_seconds = 0.0
-        rerank_seconds = 0.0
         for register, fake_document in fake_documents:
             started = perf_counter()
             vector_results = self.vector.search_embedding_text(
                 investigation_id,
                 fake_document,
-                limit=self.vector_candidates_per_document,
+                limit=self.top_chunks_per_document,
                 folder_paths=folder_paths,
                 source_types=source_types,
             )
             vector_seconds += perf_counter() - started
-            tagged_results = tag_hyde_results(vector_results, register)
-            started = perf_counter()
-            per_document_hits.extend(
-                self.reranker.rerank(
-                    fake_document,
-                    tagged_results,
-                    self.top_chunks_per_document,
-                )
-            )
-            rerank_seconds += perf_counter() - started
+            per_document_hits.extend(tag_hyde_results(vector_results, register))
         timings.append(TimingStep(f"Hyde vector retrieval ({len(fake_documents)} documents)", vector_seconds))
-        timings.append(TimingStep(f"Hyde rerank ({len(fake_documents)} documents)", rerank_seconds))
 
         started = perf_counter()
         merged = merge_hyde_results(per_document_hits, final_limit)
@@ -145,16 +128,12 @@ def merge_hyde_results(results: list[SearchResult], limit: int) -> list[SearchRe
     for result in results:
         queries.setdefault(result.chunk_id, set()).update(result.retrieval_queries)
         existing = merged.get(result.chunk_id)
-        if existing is None or hyde_score_tuple(result) > hyde_score_tuple(existing):
+        if existing is None or result.score > existing.score:
             merged[result.chunk_id] = result
     return [
         replace(result, retrieval_queries=tuple(sorted(queries.get(result.chunk_id, set()))))
         for result in list(merged.values())[:limit]
     ]
-
-
-def hyde_score_tuple(result: SearchResult) -> tuple[float, float]:
-    return (float(result.rerank_score or 0.0), float(result.score))
 
 
 def choose_hyde_model(client: Any, fallback_model: str, preferred_model: str = HYDE_PREFERRED_MODEL) -> str:

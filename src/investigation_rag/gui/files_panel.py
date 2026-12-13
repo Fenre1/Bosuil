@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
 from investigation_rag.db.sqlite_db import SQLiteDB
 from investigation_rag.gui.chunk_preview import ChunkPreview
 from investigation_rag.gui.folder_scope import FolderScopePanel
+from investigation_rag.gui.metadata_view import metadata_html
 from investigation_rag.utils.windows_open import open_containing_folder, open_file
 
 
@@ -108,6 +109,7 @@ class FilesPanel(QWidget):
         self.tree.itemExpanded.connect(self.load_file_chunks)
 
         self.preview = ChunkPreview(db=db)
+        self.preview.viewer.anchorClicked.connect(self.open_metadata_chunk)
         self.preview.previous_requested.connect(lambda: self.select_adjacent_chunk(-1))
         self.preview.next_requested.connect(lambda: self.select_adjacent_chunk(1))
 
@@ -406,8 +408,26 @@ class FilesPanel(QWidget):
         item.setToolTip(0, "Click to show chunk content")
         return item
 
+    def open_metadata_chunk(self, url) -> None:
+        item = self.tree.currentItem()
+        if url.scheme() != "chunk" or not url.path().isdigit() or item is None:
+            return
+        if (self.selected_item_data() or {}).get("kind") != "file":
+            return
+        item.setExpanded(True)
+        for index in range(item.childCount()):
+            chunk = item.child(index)
+            if (chunk.data(0, Qt.UserRole) or {}).get("chunk_index") == int(url.path()):
+                self.tree.setCurrentItem(chunk)
+                return
+
     def update_preview(self) -> None:
         data = self.selected_item_data()
+        if data and data.get("kind") == "file":
+            self.preview.clear()
+            passages = self.db.document_metadata_for_file(data["file_id"])
+            self.preview.viewer.setHtml(metadata_html(data["path"], passages, links=True))
+            return
         if data is None or data.get("kind") != "chunk":
             self.preview.clear()
             return

@@ -8,8 +8,8 @@ from investigation_rag.chunking.deterministic import DeterministicChunker
 from investigation_rag.extractors import get_extractor_version_for_suffix
 
 
-METADATA_FTS_SIGNATURE = "chunk-metadata-fts-v2"
-EMBEDDING_INPUT_SIGNATURE = "embedding-input-source-v3"
+METADATA_FTS_SIGNATURE = "document-sections-v1"
+EMBEDDING_INPUT_SIGNATURE = "embedding-input-context-v4"
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,8 @@ def pipeline_signatures(
     suffix: str,
     chunker: DeterministicChunker,
     embedding_model: str,
+    metadata_model: str = "",
+    metadata_num_ctx: int = 16_384,
 ) -> PipelineSignatures:
     """Return every processing generation that can invalidate stored work.
 
@@ -53,7 +55,9 @@ def pipeline_signatures(
     return PipelineSignatures(
         extraction=get_extractor_version_for_suffix(suffix),
         chunking=_versioned_digest("chunking-v2", chunking_payload),
-        metadata=METADATA_FTS_SIGNATURE,
+        metadata=_versioned_digest(METADATA_FTS_SIGNATURE, {
+            "model": metadata_model, "context": metadata_num_ctx,
+        }),
         embedding_input=EMBEDDING_INPUT_SIGNATURE,
         embedding_model=embedding_model.strip(),
     )

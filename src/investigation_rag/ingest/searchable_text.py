@@ -24,6 +24,8 @@ def keyword_searchable_text(path: Path, chunk_text: str, metadata: dict[str, obj
 
     del path
     context = _metadata_context(metadata)
+    if metadata.get("passage_context"):
+        context.append(str(metadata["passage_context"]))
     return "\n".join([*context, "", str(chunk_text)])
 
 

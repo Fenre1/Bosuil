@@ -66,7 +66,53 @@ The GUI includes an investigation selector, create/edit dialog, root folder mana
 
 Use the left sidebar to switch between the nine work areas. The page header shows the active investigation. Resizable panes and scrollable pages keep controls accessible in smaller windows; search results appear above the source preview so document columns have more room.
 
-The **Evaluatie** tab loads an `.xlsx` workbook containing `Question`, `Answer`, and `Points` columns, with optional `qID` and `Comment` columns. It runs every question independently through the currently loaded investigation and selected RAG settings, then uses the local `qwen3.6:latest` model to award points. The exported workbook preserves the input, adds the generated answer, judge score, and any evaluation error, and includes an `Evaluation Summary` worksheet with the run parameters and score totals.
+## Document retrieval
+
+Run **Fast rescan** once after updating. Bosuil builds the new index with the configured local
+`OLLAMA_LLM_MODEL`. Set `METADATA_LLM_MODEL` to use another model for indexing. The first
+scan can take a long time. Each request covers up to ten passages within `METADATA_NUM_CTX`
+(default 16384). Unchanged descriptions are cached in the investigation. The scan log reports
+cache hits, requests and files pending. If generation fails, run Fast rescan to retry after
+restoring the model. The indexed source text stays searchable.
+
+Select a file in **Files** to inspect its identity, overview, section summaries, topics,
+terminology and generated questions. Click a chunk link to check its source. Attachments
+have their own descriptions. Folder names like `requested information/KLM` or
+`Opgevraagde informatie/KLM` identify KLM as the supplier. Other folder names are
+searchable too. The model generates the author, speaker and subject from the contents.
+These descriptions influence search and answers immediately and can contain errors.
+
+Choose **documents** in Search to inspect results without generating an answer.
+The RAG and Evaluatie selectors also include these options.
+
+| Mode | CLI name | How it works |
+|---|---|---|
+| Documents + passages | `documents` | Combines direct passage hits with passages from relevant document sections, then answers directly. |
+| Document ledger | `document-ledger` | Reads up to 50 combined passages in batches of five before answering. |
+| Adaptive ledger | `adaptive` | Uses the same budget. During existing ledger rounds the model can propose up to two keyword or semantic searches. Each can replace up to five unread passages. |
+
+Section descriptions include generated questions and have their own full-text and vector
+index in SQLite. They reuse the passage search query embedding. Folder and type filters
+apply to both indexes and follow-up searches. Citations link to the original passages.
+Existing modes including HyDE remain selectable. All modes share updated passage context.
+Hybrid results keep reciprocal rank fusion order and HyDE keeps the nearest 20 passages
+per hypothetical document in vector order. The lexical reranking step has been removed.
+
+## Evaluating retrieval
+
+**Evaluatie** reads `Question`, `Answer` and `Points` columns from an Excel workbook.
+`qID` and `Comment` are optional. The local judge scores each answer independently.
+The following optional columns measure the evidence sent to the answering pipeline.
+
+| Column | One target per line within the cell |
+|---|---|
+| Expected documents | File name, trailing path such as `KLM/interview.txt`, or attachment name |
+| Expected passages | Excerpt from one passage (case and whitespace ignored) or a chunk ID |
+
+Hover over the row status to see ranks and elapsed RAG time. Export the report for the
+answer, judge score, errors, ranks in input order and recall (targets found divided by
+targets supplied). Summary recall pools targets across measured rows. Timings exclude
+the judge. Missing target columns leave the corresponding metrics blank.
 
 ## Performance diagnostics
 
@@ -90,6 +136,8 @@ investigation-rag scan-investigation --name "Case A" --scan-mode verify
 investigation-rag scan-investigation --name "Case A" --scan-mode rebuild
 investigation-rag search-investigation --name "Case A" --mode keyword "invoice"
 investigation-rag search-investigation --name "Case A" --mode semantic "payments after May"
+investigation-rag search-investigation --name "Case A" --mode documents "Who reported the delay?"
+investigation-rag ask --name "Case A" --retrieval-profile adaptive "Who reported the delay?"
 investigation-rag ask --name "Case A" "What evidence mentions payments after May?"
 investigation-rag ask --name "Case A" --retrieval-profile hyde "What evidence mentions payments after May?"
 ```
@@ -133,11 +181,12 @@ There is no OCR or image understanding. Scanned documents should be processed wi
 
 ### Viewing passages
 
-The file browser, search results and answer citations share three preview modes:
+The file browser, search results and answer citations share four preview modes.
 
 - **Source** renders the original PDF page with highlighted passage regions, page navigation, zoom and a Show passage action. For DOCX and MSG it shows extracted document structure, supported inline formatting, lists and tables with the passage highlighted. TXT preserves whitespace and shows source line numbers. DOCX rendering does not reproduce Word's exact pagination or every layout feature.
 - **Readable text** shows the indexed passage, including its supported formatting, without embedding-only context.
 - **Embedding input** shows the complete text composed for the embedding model, including metadata and overlap.
+- **Metadata** shows the source, document identity and generated context for this passage.
 
 Earlier/Later passage navigation stays within the same document or attachment. Search-result and citation navigation remain separate. Attachments, including nested messages, are addressed through their parent message and attachment indexes rather than deleted temporary extraction paths.
 

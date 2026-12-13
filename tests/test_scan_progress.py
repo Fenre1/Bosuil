@@ -24,12 +24,10 @@ def app_config(tmp_path: Path) -> AppConfig:
         rag_keyword_candidates=64,
         rag_vector_candidates=64,
         rag_fusion_candidates=80,
-        rag_rerank_candidates=80,
         rag_final_answer_chunks=8,
         rag_deep_keyword_candidates=150,
         rag_deep_vector_candidates=150,
         rag_deep_fusion_candidates=200,
-        rag_deep_rerank_candidates=200,
         rag_deep_final_answer_chunks=12,
         gui_lazy_load_file_chunk_text=True,
     )

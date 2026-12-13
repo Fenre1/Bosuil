@@ -126,6 +126,7 @@ class OllamaClient:
         *,
         options: dict[str, Any] | None = None,
         think: bool | None = None,
+        json_output: bool = False,
     ) -> OllamaGeneration:
         if not model:
             raise OllamaError("OLLAMA_LLM_MODEL is not configured.")
@@ -138,6 +139,8 @@ class OllamaClient:
             request_json["options"] = generation_options
         if think is not None:
             request_json["think"] = think
+        if json_output:
+            request_json["format"] = "json"
 
         try:
             response = self._request(

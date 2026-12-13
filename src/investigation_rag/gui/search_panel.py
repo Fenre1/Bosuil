@@ -85,7 +85,7 @@ class SearchPanel(QWidget):
         self.query_edit.returnPressed.connect(self.run_search)
         self.query_edit.textChanged.connect(self.update_search_button_state)
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["keyword", "semantic", "hybrid"])
+        self.mode_combo.addItems(["keyword", "semantic", "hybrid", "documents"])
         self.search_button = QPushButton("Search")
         self.search_button.setObjectName("PrimaryButton")
         self.search_button.clicked.connect(self.run_search)
@@ -726,6 +726,8 @@ def source_badges_for_result(result: SearchResult, fallback_mode: str | None = N
         badges.append("keyword")
     if "vector" in source or result.vector_rank is not None:
         badges.append("semantic")
+    if "document" in source:
+        badges.append("document")
     if not badges and source:
         badges.append(source.replace("+", " + "))
     if not badges and fallback_mode:
@@ -934,8 +936,6 @@ def retrieval_detail_rows(result: SearchResult, fallback_mode: str | None = None
     ranks = ranking_summary(result)
     if ranks:
         rows.append(("Ranks", ranks))
-    if result.rerank_score is not None:
-        rows.append(("Rerank score", f"{result.rerank_score:.3f}"))
     if result.context_role and result.context_role != "primary":
         rows.append(("Context role", result.context_role))
     return rows
@@ -1019,6 +1019,9 @@ def metadata_keys_for_type(source_type: str) -> list[str]:
 
 def hidden_metadata_keys() -> set[str]:
     return {
+        "document_identity",
+        "document_section",
+        "document_summary",
         "display_html",
         "embedding_context",
         "source_content_hash",

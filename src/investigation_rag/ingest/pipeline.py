@@ -18,6 +18,7 @@ from investigation_rag.embeddings.embedding_cache import EmbeddingCache
 from investigation_rag.embeddings.ollama_client import OllamaClient, OllamaError
 from investigation_rag.extractors import get_extractor_for_path, get_extractor_version_for_suffix
 from investigation_rag.extractors.base import ExtractedDocument
+from investigation_rag.ingest.document_metadata import DocumentDescriber, save_sections
 from investigation_rag.ingest.extraction_cache import ExtractionCache
 from investigation_rag.ingest.hashing import sha256_file, sha256_text
 from investigation_rag.ingest.pipeline_state import PipelineSignatures, pipeline_signatures
@@ -70,6 +71,7 @@ class ScanSummary:
     failed: int = 0
     disappeared: int = 0
     embedding_errors: int = 0
+    metadata_pending: int = 0
     stopped: bool = False
     timings: dict[str, float] = field(default_factory=dict)
     timing_counts: dict[str, int] = field(default_factory=dict)
@@ -109,6 +111,7 @@ class ScanPipeline:
         self._embedding_queue_chars = 0
         self._embedding_error_file_ids: set[int] = set()
         self._ollama_client: OllamaClient | None = None
+        self._describer: DocumentDescriber | None = None
         self._scan_session: object | None = None
         self._pending_embedding_signatures: dict[int, PipelineSignatures] = {}
         self._pending_embedding_expected: dict[int, int] = {}
@@ -116,6 +119,7 @@ class ScanPipeline:
         self._verbose_file_logs = True
         self._signature_cache: dict[str, PipelineSignatures] = {}
         self._file_notice_keys: set[str] = set()
+        self._metadata_pending = 0
 
     def _record_timing(self, label: str, seconds: float, count: int = 1) -> None:
         self._timings[label] = self._timings.get(label, 0.0) + seconds
@@ -129,6 +133,8 @@ class ScanPipeline:
                 key,
                 self.chunker,
                 self.config.ollama_embed_model,
+                self.config.metadata_llm_model or self.config.ollama_llm_model,
+                self.config.metadata_num_ctx,
             )
             self._signature_cache[key] = signatures
         return signatures
@@ -164,6 +170,7 @@ class ScanPipeline:
         self._embedded_vectors_by_file = {}
         self._signature_cache = {}
         self._file_notice_keys = set()
+        self._metadata_pending = 0
         self._scan_session = None
         summary = ScanSummary()
         seen_file_ids: set[int] = set()
@@ -177,6 +184,11 @@ class ScanPipeline:
                     raise ValueError("Investigation has no root folders.")
                 scan_id = self.db.start_scan(investigation_id)
                 self.log(f"Scanning {len(roots)} root folder(s) in {scan_mode.value} mode.")
+                if self.config.metadata_llm_model or self.config.ollama_llm_model:
+                    self._describer = DocumentDescriber(self.config, self.db)
+                    self.log(f"Document metadata model: {self._describer.model}")
+                else:
+                    self.log("Document metadata skipped. Configure METADATA_LLM_MODEL or OLLAMA_LLM_MODEL.")
 
                 phase_started = monotonic()
                 manifest = list(scan_session.load_manifest())
@@ -433,8 +445,16 @@ class ScanPipeline:
             self._scan_session = None
             if self._ollama_client is not None:
                 self._ollama_client.close()
+            if self._describer is not None:
+                self._describer.client.close()
+                self._describer = None
 
     def _attach_and_log_timings(self, summary: ScanSummary) -> None:
+        summary.metadata_pending = self._metadata_pending
+        if self._describer:
+            self.log(f"Document metadata: {self._describer.cache_hits} cache hits, "
+                     f"{self._describer.client.request_count} requests, "
+                     f"{summary.metadata_pending} files pending.")
         summary.timings = dict(self._timings)
         summary.timing_counts = dict(self._timing_counts)
         ordered = sorted(self._timings.items(), key=lambda item: item[1], reverse=True)
@@ -460,8 +480,8 @@ class ScanPipeline:
     def _finish_stopped_scan(self, scan_id: int, summary: ScanSummary, started_at: float) -> ScanSummary:
         summary.stopped = True
         elapsed_seconds = monotonic() - started_at
-        message = self._summary_text(summary, elapsed_seconds)
         self._attach_and_log_timings(summary)
+        message = self._summary_text(summary, elapsed_seconds)
         self.db.finish_scan(scan_id, "stopped", message)
         self.log("Scan stopped. Progress was saved; run the scan again to continue.")
         self.log(message)
@@ -860,6 +880,15 @@ class ScanPipeline:
             phase_started = monotonic()
             chunks = self.chunker.chunk_document(document)
             self._record_timing("chunking", monotonic() - phase_started, len(chunks))
+            metadata_complete = True
+            if chunks and self._describer:
+                phase_started = monotonic()
+                metadata_complete = self._describer.describe(
+                    chunks, self.stop_requested, lambda message: self.log(f"{path}: {message}")
+                )
+                if not metadata_complete:
+                    self._metadata_pending += 1
+                self._record_timing("document metadata", monotonic() - phase_started)
             records = self._chunk_records(
                 investigation_id,
                 file_id,
@@ -873,6 +902,7 @@ class ScanPipeline:
             with batch:
                 self.db.set_chunks_inactive_for_file(file_id)
                 self.db.insert_chunks(records)
+                save_sections(self.db, records)
                 self.db.mark_file_extraction(file_id, "done", None, extractor_version)
                 self._set_pipeline_state(
                     file_id,
@@ -881,6 +911,8 @@ class ScanPipeline:
                     vector_status="pending" if records and signatures.embedding_model else "done",
                     active_vector_count=0,
                 )
+                if not metadata_complete and self._scan_session:
+                    self._scan_session.update_pipeline_state(file_id, metadata_status="pending")
             self._record_timing("SQLite/FTS chunk writes", monotonic() - phase_started, len(records))
             delete_vectors = getattr(self.lancedb_store, "delete_vectors_for_files", None)
             if replace_existing_vectors and callable(delete_vectors):
@@ -1050,6 +1082,16 @@ class ScanPipeline:
         ollama = self._ollama_client
         cache = EmbeddingCache(self.db, ollama, self.config.ollama_embed_model)
         texts = [str(record.get("embedding_text") or record["chunk_text"]) for record in records]
+        # Submit section embeddings with the passage batch. The separate SQLite
+        # index travels with the workspace, including on vector-only rebuilds.
+        ids = [str(r["id"]) for r in records]
+        placeholders = ",".join("?" for _ in ids)
+        with self.db.connection() as conn:
+            sections = conn.execute(
+                f"SELECT id,description FROM document_sections WHERE anchor_id IN ({placeholders})", ids,
+            ).fetchall()
+        budget = min(self.config.chunk_max_chars, self.config.chunk_max_tokens * 3)
+        texts.extend(row["description"].encode("utf-8")[:budget].decode("utf-8", "ignore") for row in sections)
         try:
             vectors = cache.embed_texts(texts)
         finally:
@@ -1065,6 +1107,14 @@ class ScanPipeline:
             self._timing_counts["embedding cache misses"] = (
                 self._timing_counts.get("embedding cache misses", 0) + timing.cache_misses
             )
+        if sections:
+            from array import array
+            with self.db.transaction() as conn:
+                conn.executemany(
+                    "UPDATE document_sections SET vector=?, embedding_model=? WHERE id=?",
+                    [(array("f", vec).tobytes(), self.config.ollama_embed_model, row["id"])
+                     for row, vec in zip(sections, vectors[len(records):])],
+                )
         lancedb_records = []
         for record, vector in zip(records, vectors):
             lancedb_records.append(
@@ -1228,6 +1278,7 @@ class ScanPipeline:
             f"failed={summary.failed}",
             f"disappeared={summary.disappeared}",
             f"embedding_errors={summary.embedding_errors}",
+            f"metadata_pending={summary.metadata_pending}",
         ]
         if summary.total_files:
             parts.append(f"bytes={cls._format_bytes(summary.scanned_bytes)}/{cls._format_bytes(summary.total_bytes)}")

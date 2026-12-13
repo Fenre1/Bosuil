@@ -8,6 +8,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
 from investigation_rag.gui.source_view import LocalTextBrowser, SourceView
+from investigation_rag.gui.metadata_view import metadata_html
 from investigation_rag.ingest.searchable_text import stable_embedding_text
 
 
@@ -30,10 +31,12 @@ class ChunkPreview(QWidget):
         self.source_button = QPushButton("Source")
         self.formatted_button = QPushButton("Readable text")
         self.plain_button = QPushButton("Embedding input")
+        self.metadata_button = QPushButton("Metadata")
         group = QButtonGroup(self)
         group.setExclusive(True)
         modes = QHBoxLayout()
-        for button, mode in ((self.source_button, "source"), (self.formatted_button, "readable"), (self.plain_button, "embedding")):
+        for button, mode in ((self.source_button, "source"), (self.formatted_button, "readable"),
+                             (self.plain_button, "embedding"), (self.metadata_button, "metadata")):
             button.setCheckable(True)
             group.addButton(button)
             button.clicked.connect(lambda checked, value=mode: self.set_mode(value))
@@ -93,7 +96,7 @@ class ChunkPreview(QWidget):
         self.context_label.show()
         self.previous_button.setEnabled(has_previous)
         self.next_button.setEnabled(has_next)
-        for button in (self.source_button, self.formatted_button, self.plain_button):
+        for button in (self.source_button, self.formatted_button, self.plain_button, self.metadata_button):
             button.setEnabled(True)
         self.source_view.clear()
         self._source_loaded = False
@@ -114,7 +117,7 @@ class ChunkPreview(QWidget):
         self.context_label.clear()
         self.context_label.hide()
         for button in (self.previous_button, self.next_button, self.source_button, self.formatted_button,
-                       self.plain_button, self.earlier_button, self.later_button):
+                       self.plain_button, self.metadata_button, self.earlier_button, self.later_button):
             button.setEnabled(False)
         self.viewer.clear()
         self.stack.setCurrentWidget(self.viewer)
@@ -147,7 +150,10 @@ class ChunkPreview(QWidget):
         self.source_button.setChecked(self._mode == "source")
         self.formatted_button.setChecked(self._mode == "readable")
         self.plain_button.setChecked(self._mode == "embedding")
-        if self._mode == "embedding":
+        self.metadata_button.setChecked(self._mode == "metadata")
+        if self._mode == "metadata":
+            self.viewer.setHtml(metadata_html(self._path, [(self._chunk_index or 0, self._metadata)]))
+        elif self._mode == "embedding":
             self.viewer.setPlainText(stable_embedding_text(self._plain_text, self._metadata))
         elif self._metadata.get("display_html"):
             self.viewer.setHtml(str(self._metadata["display_html"]))

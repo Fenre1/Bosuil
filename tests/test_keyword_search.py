@@ -6,4 +6,5 @@ def test_query_terms_extracts_unique_keywords_case_insensitively():
 
 
 def test_to_fts_query_uses_query_terms():
-    assert to_fts_query("  invoice: overdue! invoice ") == "invoice overdue"
+    assert to_fts_query("  invoice: overdue! invoice ") == '"invoice" OR "overdue"'
+    assert to_fts_query("Welke acties heeft KLM bij BR-041?") == '"acties" OR "KLM" OR "BR-041"'

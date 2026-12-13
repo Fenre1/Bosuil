@@ -28,7 +28,6 @@ class SearchResult:
     keyword_rank: int | None = None
     vector_rank: int | None = None
     fused_rank: int | None = None
-    rerank_score: float | None = None
     context_role: str = "primary"
 
     @property

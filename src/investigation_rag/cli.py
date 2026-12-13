@@ -32,7 +32,7 @@ from investigation_rag.retrieval.hyde import (
 )
 from investigation_rag.retrieval.keyword_search import KeywordSearcher
 from investigation_rag.retrieval.pipeline import RetrievalPipeline
-from investigation_rag.retrieval.profiles import profile_from_config
+from investigation_rag.retrieval.profiles import DOCUMENT_PROFILES, LEDGER_PROFILE_NAMES, PROFILE_LABELS, profile_from_config
 from investigation_rag.retrieval.query_expansion import QueryExpander
 from investigation_rag.retrieval.vector_search import VectorSearcher
 from investigation_rag.workspace import InvestigationWorkspace, WorkspaceCatalog
@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     search = sub.add_parser("search-investigation", help="Search one investigation.")
     add_investigation_selector(search)
     search.add_argument("query")
-    search.add_argument("--mode", choices=["keyword", "semantic", "hybrid"], default="keyword")
+    search.add_argument("--mode", choices=["keyword", "semantic", "hybrid", "documents"], default="keyword")
     search.add_argument("--limit", type=int, default=None)
     search.add_argument(
         "--type",
@@ -122,7 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_investigation_selector(ask)
     ask.add_argument("question")
     ask.add_argument("--top-k", type=int, default=None)
-    ask.add_argument("--retrieval-profile", choices=["legacy", "standard", "deep", "hyde"], default="standard")
+    ask.add_argument("--retrieval-profile", choices=list(PROFILE_LABELS), default="standard")
     ask.add_argument(
         "--type",
         dest="source_types",
@@ -255,7 +255,7 @@ def cmd_ask(args: argparse.Namespace, config: AppConfig, catalog: WorkspaceCatal
             config.ollama_base_url,
             timeout=config.ollama_timeout_seconds,
             allow_remote=config.ollama_allow_remote,
-            num_ctx=config.ollama_embed_num_ctx,
+            num_ctx=config.ollama_num_ctx,
         ),
         config.ollama_llm_model,
     )
@@ -271,7 +271,7 @@ def cmd_ask(args: argparse.Namespace, config: AppConfig, catalog: WorkspaceCatal
             chunk_limit=HYDE_FINAL_CHUNK_LIMIT,
             batch_size=HYDE_LEDGER_BATCH_SIZE,
         )
-    elif args.evidence_ledger:
+    elif args.evidence_ledger or args.retrieval_profile in LEDGER_PROFILE_NAMES:
         response = answerer.answer_with_evidence_ledger(
             investigation_id,
             args.question,
@@ -309,6 +309,8 @@ def resolve_workspace(catalog: WorkspaceCatalog, args: argparse.Namespace) -> In
 
 
 def build_searcher(config: AppConfig, db: SQLiteDB, mode: str) -> object:
+    if mode == "documents":
+        return build_rag_searcher(config, db, mode)
     keyword = KeywordSearcher(db)
     if mode == "keyword":
         return keyword
@@ -320,7 +322,7 @@ def build_searcher(config: AppConfig, db: SQLiteDB, mode: str) -> object:
             config.ollama_base_url,
             timeout=config.ollama_timeout_seconds,
             allow_remote=config.ollama_allow_remote,
-            num_ctx=config.ollama_num_ctx,
+            num_ctx=config.ollama_embed_num_ctx,
         ),
         config.ollama_embed_model,
     )
@@ -357,13 +359,17 @@ def build_rag_searcher(config: AppConfig, db: SQLiteDB, profile_name: str = "sta
         return HydeSearcher(vector, hyde_llm)
     profile = profile_from_config(config, normalized_profile)
     query_expander = QueryExpander(llm) if profile.query_expansion_enabled and llm is not None else None
-    return RetrievalPipeline(
+    pipeline = RetrievalPipeline(
         keyword=keyword,
         vector=vector,
         db=db,
         profile=profile,
         query_expander=query_expander,
     )
+    if normalized_profile in DOCUMENT_PROFILES:
+        from investigation_rag.retrieval.document_search import DocumentSearcher
+        return DocumentSearcher(pipeline, adaptive=normalized_profile == "adaptive")
+    return pipeline
 
 
 if __name__ == "__main__":

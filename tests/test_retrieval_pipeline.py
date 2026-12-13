@@ -39,7 +39,6 @@ def test_pipeline_retrieves_broadly_but_returns_compact_final_pack():
         keyword_candidates=64,
         vector_candidates=64,
         fusion_candidates=80,
-        rerank_candidates=80,
         final_answer_chunks=2,
     )
     keyword = FakeSearcher([result("weak", "unrelated"), result("strong", "invoice payment date")])
@@ -51,12 +50,11 @@ def test_pipeline_retrieves_broadly_but_returns_compact_final_pack():
     assert len(packed) == 2
     assert keyword.limits == [64]
     assert vector.limits == [64]
-    assert {item.chunk_id for item in packed} <= {"strong", "support", "weak"}
+    assert [item.chunk_id for item in packed] == ["weak", "support"]
     assert [step.label for step in pipeline.last_timing_steps] == [
         "Keyword retrieval",
         "Vector retrieval",
         "Result fusion",
-        "Rerank",
         "Retrieval total",
     ]
 
@@ -67,7 +65,6 @@ def test_pipeline_passes_folder_scope_to_retrievers():
         keyword_candidates=2,
         vector_candidates=3,
         fusion_candidates=4,
-        rerank_candidates=4,
         final_answer_chunks=2,
     )
     keyword = ScopedFakeSearcher([result("keyword")])
@@ -86,7 +83,6 @@ def test_pipeline_passes_file_type_scope_to_retrievers():
         keyword_candidates=2,
         vector_candidates=3,
         fusion_candidates=4,
-        rerank_candidates=4,
         final_answer_chunks=2,
     )
     keyword = ScopedFakeSearcher([result("keyword")])
@@ -105,7 +101,6 @@ def test_pipeline_records_deep_retrieval_timing_steps():
         keyword_candidates=2,
         vector_candidates=2,
         fusion_candidates=4,
-        rerank_candidates=4,
         final_answer_chunks=2,
         query_expansion_enabled=True,
         context_expansion_enabled=True,
@@ -122,7 +117,6 @@ def test_pipeline_records_deep_retrieval_timing_steps():
         "Keyword retrieval (2 queries)",
         "Vector retrieval (2 queries)",
         "Result fusion",
-        "Rerank",
         "Context expansion",
         "Retrieval total",
     ]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from time import perf_counter
 from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -33,6 +34,7 @@ from investigation_rag.evaluation import (
     export_evaluation_report,
     format_points,
     load_evaluation_workbook,
+    measure_retrieval,
     parse_judge_score,
     summarize_evaluation,
 )
@@ -45,6 +47,7 @@ from investigation_rag.gui.rag_panel import (
     answer_model_label,
 )
 from investigation_rag.rag.runner import RagRunner
+from investigation_rag.retrieval.profiles import PROFILE_LABELS
 from investigation_rag.rag.strict_answering import ANSWER_STYLE_BOTH, ANSWER_STYLE_LENIENT, ANSWER_STYLE_STRICT
 
 
@@ -110,7 +113,9 @@ class EvaluationWorker(QObject):
                 self.row_started.emit(self.run_id, index, total, row.worksheet_row)
                 self.status.emit(self.run_id, f"Question {index} of {total}: running the RAG pipeline.")
                 generated_answer = ""
+                measurement = None
                 try:
+                    started = perf_counter()
                     response = runner.answer(
                         row.question,
                         history=[],
@@ -119,6 +124,7 @@ class EvaluationWorker(QObject):
                         ),
                     )
                     generated_answer = response.answer
+                    measurement = measure_retrieval(row, response.results, perf_counter() - started)
                     if self._cancel_requested or QThread.currentThread().isInterruptionRequested():
                         cancelled = True
                         break
@@ -128,12 +134,14 @@ class EvaluationWorker(QObject):
                         row=row,
                         generated_answer=generated_answer,
                         awarded_points=score,
+                        retrieval=measurement,
                     )
                 except Exception as exc:
                     outcome = EvaluationOutcome(
                         row=row,
                         generated_answer=generated_answer,
                         error=str(exc),
+                        retrieval=measurement,
                     )
                 self.row_finished.emit(self.run_id, outcome)
         except Exception as exc:
@@ -200,11 +208,8 @@ class EvaluationPanel(QWidget):
 
         self.profile_combo = QComboBox()
         self.profile_combo.setMinimumWidth(190)
-        self.profile_combo.addItem("Standard retrieval", "standard")
-        self.profile_combo.addItem("Deep retrieval", "deep")
-        self.profile_combo.addItem("Evidence ledger RAG", "ledger")
-        self.profile_combo.addItem("Hyde", "hyde")
-        self.profile_combo.addItem("Legacy retrieval", "legacy")
+        for key, label in PROFILE_LABELS.items():
+            self.profile_combo.addItem(label, key)
 
         self.answer_style_combo = QComboBox()
         self.answer_style_combo.setMinimumWidth(150)
@@ -445,7 +450,15 @@ class EvaluationPanel(QWidget):
         self.results_table.item(table_row, 4).setText(score)
         status_item = self.results_table.item(table_row, 6)
         status_item.setText("Completed" if outcome.completed else "Error")
-        status_item.setToolTip(outcome.error)
+        details = [outcome.error] if outcome.error else []
+        if outcome.retrieval:
+            seconds, _, _, documents, passages = outcome.retrieval.values()
+            details.append(f"RAG time: {seconds} s")
+            if documents:
+                details.append(f"Document ranks: {documents}")
+            if passages:
+                details.append(f"Passage ranks: {passages}")
+        status_item.setToolTip("\n".join(details))
         self.results_table.resizeRowToContents(table_row)
 
     def apply_status(self, run_id: int, message: str) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
+from investigation_rag.ingest.document_metadata import passage_context
 from investigation_rag.rag.citations import citation_label
 from investigation_rag.retrieval.ranking import SearchResult, result_location_label
 
@@ -34,6 +35,11 @@ Return only the standalone search query text.
 """
 
 
+ROLE_INSTRUCTIONS = """Distinguish the supplier of a file, its author, the speaker, and the actor.
+Use document and passage context to interpret who is speaking. Name who actually performed
+the action, including when a witness describes another organisation's actions."""
+
+
 EVIDENCE_LEDGER_INSTRUCTIONS = """You are building an evidence ledger for a local investigation question.
 Use only the current chunk batch as evidence for new ledger entries.
 Use the existing ledger only to avoid duplicate entries and to notice contradictions or qualifications.
@@ -44,6 +50,8 @@ Return only valid JSON with this shape:
   "new_evidence": [
     {
       "claim": "The document says X happened on date Y.",
+      "reported_by": "Speaker or source of the account",
+      "actor": "Who performed the action",
       "source_chunk_id": "...",
       "support_type": "supports | contradicts | qualifies | background",
       "confidence": "high | medium | low",
@@ -57,6 +65,7 @@ If the batch adds no new relevant information, return {"new_evidence": []}.
 
 
 LEDGER_FINAL_ANSWER_INSTRUCTIONS = """You are answering a local investigation question from an evidence ledger.
+Keep the person reporting an event distinct from the actor named in each entry.
 Use only the evidence ledger below. Do not use retrieved chunks, conversation history, or general world knowledge as evidence.
 If the ledger does not contain enough evidence, say: "The evidence ledger is insufficient to answer that."
 Every factual claim must cite ledger entries like [E1] or [E2].
@@ -144,6 +153,7 @@ def build_retrieved_context_prompt(
         history_section = f"{history_header}\n{history_text}\n\n"
     return (
         f"{instructions}\n"
+        f"{ROLE_INSTRUCTIONS}\n"
         f"{history_section}"
         f"Retrieved context:\n{context}\n\n"
         f"Question: {question}\n\n"
@@ -170,8 +180,6 @@ def format_retrieved_context(results: list[SearchResult]) -> str:
             rank_parts.append(f"vector={result.vector_rank}")
         if result.fused_rank is not None:
             rank_parts.append(f"fusion={result.fused_rank}")
-        if result.rerank_score is not None:
-            rank_parts.append(f"rerank={result.rerank_score:.3f}")
         if rank_parts:
             metadata.append(f"Ranks: {', '.join(rank_parts)}")
         if result.email_subject:
@@ -184,6 +192,9 @@ def format_retrieved_context(results: list[SearchResult]) -> str:
             metadata.append(f"Attachment: {result.attachment_name}")
         if (result.metadata or {}).get("heading_path_text"):
             metadata.append(f"Section: {result.metadata['heading_path_text']}")
+        context = passage_context(result.path, result.metadata or {})
+        if context:
+            metadata.append(context)
         metadata_text = "\n".join(metadata)
         header = citation_label(index, result)
         context_blocks.append(
@@ -205,14 +216,21 @@ def build_evidence_ledger_prompt(
     *,
     batch_number: int,
     total_batches: int,
+    suggest_search: bool = False,
 ) -> str:
     existing = json.dumps(existing_ledger, indent=2, ensure_ascii=False) if existing_ledger else "[]"
     chunks = "\n\n---\n\n".join(
         format_ledger_chunk(index, result)
         for index, result in enumerate(results, start=1)
     )
+    follow_up = (
+        'In the same JSON object you may add "next_search": {"mode": "keyword", "query": "..."}. '
+        'Use mode "keyword" for a distinctive identifier or name, or "semantic" for a new question. '
+        'Suggest one new search only if a lead could fill an evidence gap.\n'
+        if suggest_search else ""
+    )
     return (
-        f"{EVIDENCE_LEDGER_INSTRUCTIONS}\n\n"
+        f"{EVIDENCE_LEDGER_INSTRUCTIONS}\n{ROLE_INSTRUCTIONS}\n{follow_up}\n"
         f"Question:\n{question}\n\n"
         f"Existing ledger before batch {batch_number} of {total_batches}:\n{existing}\n\n"
         f"Current chunk batch {batch_number} of {total_batches}:\n{chunks}\n\n"
@@ -273,6 +291,9 @@ def format_ledger_chunk(index: int, result: SearchResult) -> str:
         metadata.append(f"Attachment: {result.attachment_name}")
     if (result.metadata or {}).get("heading_path_text"):
         metadata.append(f"Section: {result.metadata['heading_path_text']}")
+    context = passage_context(result.path, result.metadata or {})
+    if context:
+        metadata.append(context)
     return "\n".join(metadata) + f"\n\nRaw chunk text:\n{result.chunk_text}"
 
 
@@ -287,6 +308,10 @@ def format_ledger_entry(index: int, entry: dict[str, object]) -> str:
     quote = str(entry.get("quoted_support", "")).strip()
     lines = [f"[E{index}] {claim}"]
     details = []
+    if entry.get("reported_by"):
+        details.append(f"reported by={entry['reported_by']}")
+    if entry.get("actor"):
+        details.append(f"actor={entry['actor']}")
     if support_type:
         details.append(f"type={support_type}")
     if confidence:

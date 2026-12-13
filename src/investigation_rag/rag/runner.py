@@ -16,9 +16,7 @@ from investigation_rag.rag.strict_answering import (
     StrictAnswerer,
 )
 from investigation_rag.retrieval.hyde import HYDE_FINAL_CHUNK_LIMIT, HYDE_LEDGER_BATCH_SIZE
-
-
-LEDGER_PROFILE_NAMES = {"ledger", "hyde"}
+from investigation_rag.retrieval.profiles import LEDGER_PROFILE_NAMES
 
 
 class RagRunner:
@@ -49,8 +47,7 @@ class RagRunner:
         try:
             self.llm = OllamaLLM(self.client, answer_model)
             db = SQLiteDB(config.sqlite_path)
-            searcher_profile = "standard" if profile_name == "ledger" else profile_name
-            searcher = build_rag_searcher(config, db, searcher_profile, self.llm)
+            searcher = build_rag_searcher(config, db, profile_name, self.llm)
             self.answerer = StrictAnswerer(searcher, self.llm)
         except Exception:
             self.client.close()

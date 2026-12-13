@@ -137,6 +137,34 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   path
 );
 
+-- A long document has multiple bounded sections. Each belongs to exactly one
+-- source (including nested attachments) and points back to its actual passages.
+CREATE TABLE IF NOT EXISTS document_sections (
+  id INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  anchor_id TEXT NOT NULL UNIQUE REFERENCES chunks(id) ON DELETE CASCADE,
+  chunk_ids TEXT NOT NULL,
+  description TEXT NOT NULL,
+  path TEXT NOT NULL,
+  vector BLOB,
+  embedding_model TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sections_file ON document_sections(file_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts USING fts5(description, path);
+CREATE TRIGGER IF NOT EXISTS section_added AFTER INSERT ON document_sections BEGIN
+  INSERT INTO sections_fts(rowid,description,path) VALUES(new.id,new.description,new.path);
+END;
+CREATE TRIGGER IF NOT EXISTS section_removed AFTER DELETE ON document_sections BEGIN
+  DELETE FROM sections_fts WHERE rowid=old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS section_moved AFTER UPDATE OF path ON document_sections BEGIN
+  UPDATE sections_fts SET path=new.path WHERE rowid=new.id;
+END;
+CREATE TABLE IF NOT EXISTS document_metadata_cache (
+  cache_key TEXT PRIMARY KEY,
+  result_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS embedding_cache (
   chunk_text_hash TEXT NOT NULL,
   embedding_model TEXT NOT NULL,

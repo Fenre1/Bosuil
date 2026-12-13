@@ -6,12 +6,15 @@ from pathlib import Path
 import re
 from typing import Iterable, Mapping
 
+from investigation_rag.retrieval.ranking import SearchResult
+
 
 DEFAULT_JUDGE_MODEL = "qwen3.6:35b-a3b"
 REQUIRED_COLUMNS = {"question", "answer", "points"}
 GENERATED_ANSWER_COLUMN = "Generated Answer"
 JUDGE_SCORE_COLUMN = "Judge Score"
 EVALUATION_ERROR_COLUMN = "Evaluation Error"
+RETRIEVAL_COLUMNS = ("RAG seconds", "Document recall", "Passage recall", "Document ranks", "Passage ranks")
 SUMMARY_SHEET_NAME = "Evaluation Summary"
 NUMBER_RE = re.compile(r"(?:0|[1-9]\d*)(?:[.,]\d+)?\Z")
 
@@ -24,6 +27,8 @@ class EvaluationRow:
     max_points: Decimal
     question_id: str = ""
     comment: str = ""
+    expected_documents: tuple[str, ...] = ()
+    expected_passages: tuple[str, ...] = ()
 
     @property
     def display_id(self) -> str:
@@ -39,11 +44,49 @@ class EvaluationWorkbook:
 
 
 @dataclass(frozen=True)
+class RetrievalMeasurement:
+    seconds: float
+    document_ranks: tuple[int | None, ...]
+    passage_ranks: tuple[int | None, ...]
+
+    def values(self) -> tuple:
+        def recall(ranks):
+            return sum(rank is not None for rank in ranks) / len(ranks) if ranks else None
+
+        def display(ranks):
+            return ", ".join(str(rank or "miss") for rank in ranks)
+
+        return (round(self.seconds, 3), recall(self.document_ranks), recall(self.passage_ranks),
+                display(self.document_ranks), display(self.passage_ranks))
+
+
+def measure_retrieval(row: EvaluationRow, results: list[SearchResult], seconds: float) -> RetrievalMeasurement:
+    def normalized(text: str) -> str:
+        return " ".join(text.casefold().split())
+
+    def path_key(path: str) -> str:
+        return "/" + path.replace("\\", "/").casefold().lstrip("/")
+
+    documents = [(path_key(r.path), path_key(r.attachment_name or "")) for r in results]
+    passages = [normalized(r.chunk_text) for r in results]
+    return RetrievalMeasurement(
+        seconds,
+        tuple(next((i for i, paths in enumerate(documents, 1)
+                    if any(p.endswith(path_key(target)) for p in paths)), None)
+              for target in row.expected_documents),
+        tuple(next((i for i, text in enumerate(passages, 1)
+                    if normalized(target) in text or target == results[i - 1].chunk_id), None)
+              for target in row.expected_passages),
+    )
+
+
+@dataclass(frozen=True)
 class EvaluationOutcome:
     row: EvaluationRow
     generated_answer: str = ""
     awarded_points: Decimal | None = None
     error: str = ""
+    retrieval: RetrievalMeasurement | None = None
 
     @property
     def completed(self) -> bool:
@@ -120,6 +163,10 @@ def load_evaluation_workbook(path: str | Path) -> EvaluationWorkbook:
                 errors.append(f"Row {worksheet_row}: {exc}")
                 continue
             if question and answer:
+                def targets(name: str) -> tuple[str, ...]:
+                    cell = _optional_cell_value(worksheet, worksheet_row, columns.get(name))
+                    return tuple(line.strip() for line in _cell_text(cell).splitlines() if line.strip())
+
                 rows.append(
                     EvaluationRow(
                         worksheet_row=worksheet_row,
@@ -128,6 +175,8 @@ def load_evaluation_workbook(path: str | Path) -> EvaluationWorkbook:
                         ground_truth_answer=answer,
                         comment=_cell_text(raw_comment),
                         max_points=points,
+                        expected_documents=targets("expecteddocuments"),
+                        expected_passages=targets("expectedpassages"),
                     )
                 )
         if errors:
@@ -251,7 +300,7 @@ def export_evaluation_report(
         output_columns = _ensure_output_columns(
             worksheet,
             evaluation.header_row,
-            (GENERATED_ANSWER_COLUMN, JUDGE_SCORE_COLUMN, EVALUATION_ERROR_COLUMN),
+            (GENERATED_ANSWER_COLUMN, JUDGE_SCORE_COLUMN, EVALUATION_ERROR_COLUMN, *RETRIEVAL_COLUMNS),
         )
         header_match = _find_header(worksheet)
         if header_match is None:
@@ -267,6 +316,12 @@ def export_evaluation_report(
             worksheet.cell(row.worksheet_row, output_columns[GENERATED_ANSWER_COLUMN], generated_answer)
             worksheet.cell(row.worksheet_row, output_columns[JUDGE_SCORE_COLUMN], score)
             worksheet.cell(row.worksheet_row, output_columns[EVALUATION_ERROR_COLUMN], error)
+            metrics = outcome.retrieval if outcome else None
+            for name, value in zip(RETRIEVAL_COLUMNS, metrics.values() if metrics else [None] * len(RETRIEVAL_COLUMNS)):
+                cell = worksheet.cell(row.worksheet_row, output_columns[name])
+                cell.value = value
+                if name.endswith("recall"):
+                    cell.number_format = "0.0%"
         _write_summary_sheet(
             workbook,
             worksheet,
@@ -365,6 +420,14 @@ def _write_summary_sheet(
     summary_sheet.append(["Failed questions", summary.failed_rows])
     summary_sheet.append(["Pending questions", pending_rows])
     summary_sheet.append(["Total questions", summary.total_rows])
+    measurements = [o.retrieval for o in outcomes.values() if o.retrieval]
+    if measurements:
+        summary_sheet.append(["Mean RAG seconds", sum(m.seconds for m in measurements) / len(measurements)])
+        for label, field in (("Document recall", "document_ranks"), ("Passage recall", "passage_ranks")):
+            ranks = [rank for m in measurements for rank in getattr(m, field)]
+            if ranks:
+                summary_sheet.append([label, sum(r is not None for r in ranks) / len(ranks)])
+                summary_sheet.cell(summary_sheet.max_row, 2).number_format = "0.0%"
 
     try:
         from openpyxl.styles import Font

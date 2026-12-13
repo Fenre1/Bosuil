@@ -274,29 +274,39 @@ class StrictAnswerer:
             )
 
         ledger: list[dict[str, object]] = []
-        batches = [
-            results[index : index + batch_size]
-            for index in range(0, len(results), batch_size)
-        ]
-        for batch_index, batch in enumerate(batches, start=1):
+        adaptive = getattr(self.searcher, "adaptive", False)
+        pending = list(results[:chunk_limit])
+        results = []
+        seen_queries = {retrieval_query.casefold()}
+        attempts = 0
+        budget = chunk_limit if adaptive else len(pending)
+        rounds = (budget + batch_size - 1) // batch_size
+        for batch_index in range(1, rounds + 1):
+            batch, pending = pending[:batch_size], pending[batch_size:]
+            if not batch:
+                break
+            results.extend(batch)
+            suggest = (adaptive and attempts < 2 and batch_index < rounds
+                       and (batch_index in (3, 7) or not pending))
             self._report_progress(
                 progress_feedback,
                 progress_callback,
-                f"Evidence ledger round {batch_index} of {len(batches)}: analysing chunks "
-                f"{((batch_index - 1) * batch_size) + 1}-{((batch_index - 1) * batch_size) + len(batch)}.",
+                f"Evidence ledger round {batch_index} of {rounds}: analysing chunks "
+                f"{len(results) - len(batch) + 1}-{len(results)}.",
             )
             prompt = build_evidence_ledger_prompt(
                 question,
                 ledger,
                 batch,
                 batch_number=batch_index,
-                total_batches=len(batches),
+                total_batches=rounds,
+                suggest_search=suggest,
             )
             self._report_progress(
                 progress_feedback,
                 progress_callback,
                 format_prompt_token_estimate(
-                    f"Evidence ledger round {batch_index} of {len(batches)}",
+                    f"Evidence ledger round {batch_index} of {rounds}",
                     prompt,
                     results=batch,
                     ledger_entries=len(ledger),
@@ -313,11 +323,35 @@ class StrictAnswerer:
             self._report_progress(
                 progress_feedback,
                 progress_callback,
-                f"Evidence ledger round {batch_index} of {len(batches)} complete: added {added} new entr{'y' if added == 1 else 'ies'} "
+                f"Evidence ledger round {batch_index} of {rounds} complete: added {added} new entr{'y' if added == 1 else 'ies'} "
                 f"({len(ledger)} total).",
             )
             if ledger_callback is not None:
                 ledger_callback([dict(entry) for entry in ledger])
+            if suggest:
+                attempts += 1
+                follow_up = parse_follow_up(raw_response)
+                if follow_up is None or follow_up[1].casefold() in seen_queries:
+                    continue
+                mode, query = follow_up
+                seen_queries.add(query.casefold())
+                found = self.searcher.follow_up(
+                    investigation_id, mode, query, batch_size * 3, folder_paths, source_types,
+                )
+                # Only change the unread queue. At most one batch per lead
+                # displaces the lowest-ranked original results.
+                known = {hit.chunk_id for hit in results + pending}
+                new = []
+                for hit in found:
+                    if hit.chunk_id not in known:
+                        new.append(hit)
+                        known.add(hit.chunk_id)
+                    if len(new) >= min(batch_size, chunk_limit - len(results)):
+                        break
+                pending = (new + pending)[:chunk_limit - len(results)]
+                message = f"Follow-up {mode} search for {query!r} added {len(new)} passages."
+                search_feedback.append(message)
+                self._report_progress(progress_feedback, progress_callback, message)
 
         return EvidenceLedgerRun(
             retrieval_query=retrieval_query,
@@ -428,6 +462,8 @@ class StrictAnswerer:
             chunk_id = source.chunk_id
         enriched = {
             "claim": normalize_ledger_text(entry.get("claim")),
+            "actor": normalize_ledger_text(entry.get("actor")),
+            "reported_by": normalize_ledger_text(entry.get("reported_by")),
             "source_chunk_id": chunk_id,
             "support_type": normalize_choice(entry.get("support_type"), {"supports", "contradicts", "qualifies", "background"}, "background"),
             "confidence": normalize_choice(entry.get("confidence"), {"high", "medium", "low"}, "medium"),
@@ -482,6 +518,19 @@ class StrictAnswerer:
         return callback
 
 
+def parse_follow_up(raw_response: str) -> tuple[str, str] | None:
+    try:
+        body = json.loads(extract_json_payload(raw_response))
+    except json.JSONDecodeError:
+        return None
+    suggestion = body.get("next_search") if isinstance(body, dict) else None
+    if isinstance(suggestion, dict):
+        mode, query = suggestion.get("mode"), suggestion.get("query")
+        if mode in ("keyword", "semantic") and isinstance(query, str) and query.strip():
+            return mode, query.strip()[:400]
+    return None
+
+
 def parse_ledger_entries(raw_response: str) -> list[dict[str, object]]:
     payload = extract_json_payload(raw_response)
     try:
@@ -513,6 +562,8 @@ def is_duplicate_ledger_entry(entry: dict[str, object], ledger: list[dict[str, o
     claim = normalize_ledger_text(entry.get("claim")).casefold()
     chunk_id = normalize_ledger_text(entry.get("source_chunk_id"))
     for existing in ledger:
+        if normalize_ledger_text(existing.get("actor")).casefold() != normalize_ledger_text(entry.get("actor")).casefold():
+            continue
         if normalize_ledger_text(existing.get("claim")).casefold() == claim:
             return True
         if chunk_id and chunk_id == normalize_ledger_text(existing.get("source_chunk_id")):

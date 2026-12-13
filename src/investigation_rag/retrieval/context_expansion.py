@@ -56,7 +56,6 @@ class NeighborContextExpander:
                         keyword_rank=result.keyword_rank,
                         vector_rank=result.vector_rank,
                         fused_rank=result.fused_rank,
-                        rerank_score=result.rerank_score,
                         context_role="neighbor",
                     )
                 )
