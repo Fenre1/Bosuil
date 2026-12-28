@@ -66,6 +66,25 @@ The GUI includes an investigation selector, create/edit dialog, root folder mana
 
 Use the left sidebar to switch between the nine work areas. The page header shows the active investigation. Resizable panes and scrollable pages keep controls accessible in smaller windows; search results appear above the source preview so document columns have more room.
 
+## Contextual hybrid
+
+Choose `contextual` in Search or **Contextual hybrid** in the RAG or evaluation profile selector.
+Use an investigation indexed with the configured `OLLAMA_EMBED_MODEL`. No additional index is needed.
+
+```powershell
+investigation-rag search --name "Case A" --mode contextual --limit 20 "Who reported the delay?"
+investigation-rag ask --name "Case A" --retrieval-profile contextual --top-k 20 "Who reported the delay?"
+```
+
+The search embeds the question once with an investigation-specific instruction. It scores selected
+passages by vector dot product, normalized BM25 and passage length, then adds evidence from the two
+preceding and two following chunks in the same file. All selected passages compete in one ranking, regardless
+of folder or file type. If the immediate continuation of the strongest hit falls outside the top five,
+it moves to fifth place and counts toward the limit. Use the returned rank for ordering.
+
+Each query scans active vectors in batches, so larger indexes take longer. Ask uses
+`RAG_FINAL_ANSWER_CHUNKS` unless overridden. Larger limits can consume more of the model's context.
+
 ## Document retrieval
 
 Run **Fast rescan** once after updating. Bosuil builds the new index with the configured local

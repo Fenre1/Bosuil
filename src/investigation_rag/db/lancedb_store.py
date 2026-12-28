@@ -255,6 +255,18 @@ class LanceDBStore:
             )
         table.drop_columns(["text"])
 
+    def iter_active_vectors(self, investigation_id: int, embedding_model: str):
+        """Stream exact-search inputs without retaining a full investigation matrix."""
+        with self._lock:
+            table = self._open_table_if_exists()
+            if table is None:
+                return
+            model = embedding_model.replace("'", "''")
+            where = f"investigation_id = {int(investigation_id)} AND embedding_model = '{model}'"
+            if "is_active" in self._column_names(table):
+                where += " AND is_active = true"
+            yield from table.search().where(where).select(["chunk_id", "vector"]).to_batches(batch_size=2048)
+
     def search(
         self,
         vector: list[float],

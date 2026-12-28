@@ -286,7 +286,30 @@ def test_export_measures_retrieval_independently_of_score(case, tmp_path):
         report.close()
 
 
-@pytest.mark.parametrize("profile", ["documents", "document-ledger", "adaptive", "hyde", "ledger"])
+@pytest.mark.parametrize("profile", ["documents", "document-ledger", "adaptive", "hyde", "ledger", "contextual"])
 def test_profile_choices(profile):
     args = build_parser().parse_args(["ask", "--name", "Demo", "--retrieval-profile", profile, "Who?"])
     assert args.retrieval_profile == profile
+
+
+def test_contextual_search_and_rag_share_scoped_ranking(case, monkeypatch):
+    with pytest.raises(ValueError, match="OLLAMA_EMBED_MODEL"):
+        build_searcher(case.cfg, case.db, "contextual")
+    monkeypatch.setattr(OllamaClient, "embed", lambda self, model, texts: [[1., 0.] for _ in texts])
+    case.cfg = replace(case.cfg, ollama_embed_model="synthetic", rag_final_answer_chunks=1)
+    other = case.folder.parent / "Other"
+    other.mkdir()
+    (case.folder / "second.txt").write_text("Ook op het terrein.", encoding="utf-8")
+    (other / "notes.txt").write_text("Independent account.", encoding="utf-8")
+    scan(case, store=LanceDBStore(case.cfg.lancedb_dir))
+    searcher = build_searcher(case.cfg, case.db, "contextual")
+    hits = searcher.search(case.iid, "terrein", limit=10)
+    assert [hit.fused_rank for hit in hits] == [1, 2, 3]
+    assert hits[0].retrieval_source == "contextual"
+    # Both top matches may come from the same directory.
+    assert all("terrein" in hit.chunk_text for hit in hits[:2])
+    assert not searcher.search(case.iid, "terrein", source_types=["pdf"])
+    scoped = searcher.search(case.iid, "terrein", folder_paths=[str(other)])
+    assert [hit.chunk_id for hit in scoped] == [hits[2].chunk_id]
+    rag = build_rag_searcher(case.cfg, case.db, "contextual")
+    assert [hit.chunk_id for hit in rag.search(case.iid, "terrein")] == [hits[0].chunk_id]

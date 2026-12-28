@@ -1524,6 +1524,35 @@ class SQLiteDB:
                 [fts_query, *chunk_ids],
             )]
 
+    def contextual_passages(
+        self,
+        investigation_id: int,
+        folder_paths: list[str] | None,
+        source_types: list[str] | None,
+    ) -> list[sqlite3.Row]:
+        """Return lightweight rows in neighbor order, before computing scoped scores."""
+        filters = ["c.investigation_id = ?", "c.is_active = 1", "f.status = 'active'"]
+        params: list[object] = [investigation_id]
+        if folder_paths is not None:
+            clause, values = self._folder_scope_sql(folder_paths, alias="f")
+            filters.append(f"({clause})")
+            params.extend(values)
+        if source_types is not None:
+            clause, values = self._source_type_scope_sql(source_types, alias="c")
+            filters.append(f"({clause})")
+            params.extend(values)
+        with self.connection() as conn:
+            return conn.execute(
+                f"""
+                SELECT c.id, c.fts_rowid, c.file_id, c.chunk_index,
+                       length(c.chunk_text) AS chars, c.embedding_model
+                FROM chunks c JOIN files f ON f.id = c.file_id
+                WHERE {" AND ".join(filters)}
+                ORDER BY c.file_id, c.chunk_index, c.id
+                """,
+                params,
+            ).fetchall()
+
     def keyword_search(
         self,
         investigation_id: int,
