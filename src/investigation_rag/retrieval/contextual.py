@@ -53,6 +53,10 @@ def select(scores, files, positions, limit):
 
 
 class ContextualSearcher:
+    instruction = INSTRUCTION
+    source = "contextual"
+    timing_label = "Contextual hybrid retrieval"
+
     def __init__(self, vector: VectorSearcher, final_answer_chunks: int):
         self.vector = vector
         self.db = vector.db
@@ -61,7 +65,7 @@ class ContextualSearcher:
 
     def _similarities(self, investigation_id: int, query: str, ids: list[str]) -> np.ndarray:
         embeddings = self.vector.embeddings
-        text = format_embedding_query(query, INSTRUCTION)
+        text = format_embedding_query(query, self.instruction)
         vector = np.asarray(embeddings.embed_texts([text])[0], dtype=np.float32)
         if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all():
             raise ValueError("Invalid query embedding.")
@@ -107,22 +111,28 @@ class ContextualSearcher:
                     if rid in by_rowid:
                         lexical[by_rowid[rid]] = -rank
 
+        budget = self.final_answer_chunks if limit is None else limit
+        scores, selected = self._rank(query, rows, similarity, lexical, budget, folder_paths, source_types)
+        return self._results(ids, scores, selected, query, folder_paths, source_types, started)
+
+    def _rank(self, query, rows, similarity, lexical, budget, folder_paths, source_types):
         files = np.array([row["file_id"] for row in rows])
         positions = np.array([row["chunk_index"] for row in rows])
         lengths = np.array([row["chars"] for row in rows])
         scores = contextual_scores(similarity, lexical, lengths, files, positions)
-        budget = self.final_answer_chunks if limit is None else limit
-        selected = select(scores, files, positions, budget)
+        return scores, select(scores, files, positions, budget)
+
+    def _results(self, ids, scores, selected, query, folder_paths, source_types, started):
         hits = self.db.get_chunks_by_ids_in_folders([ids[i] for i, _ in selected], folder_paths, source_types)
         if len(hits) != len(selected):
             raise RuntimeError("Index changed during retrieval. Please retry.")
         results = []
         for rank, (row, (i, role)) in enumerate(zip(hits, selected), 1):
             hit = row_to_result(row, float(scores[i]))
-            hit.retrieval_source = "contextual"
+            hit.retrieval_source = self.source
             hit.retrieval_queries = (query,)
             hit.context_role = role
             hit.fused_rank = rank
             results.append(hit)
-        self.last_timing_steps = [TimingStep("Contextual hybrid retrieval", perf_counter() - started)]
+        self.last_timing_steps = [TimingStep(self.timing_label, perf_counter() - started)]
         return results

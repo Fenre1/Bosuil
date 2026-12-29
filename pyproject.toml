@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+reranker = ["torch>=2.6", "transformers>=5.0,<6"]
 dev = [
   "pytest>=8",
 ]

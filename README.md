@@ -405,3 +405,47 @@ python -m investigation_rag.entity_evaluation `
 The reference set is intentionally high-confidence rather than exhaustive, so
 additional extracted entities are reported but are not counted as false
 positives.
+
+## Rank all files before choosing passages
+
+Use these profiles in Search, RAG and Evaluation. The CLI accepts the same
+keys with `search --mode` and `ask --retrieval-profile`.
+
+| Profile | Key | How it chooses files |
+| --- | --- | --- |
+| All files by best passage | `all-files` | Rank each file by its strongest passage. No reranker dependencies. |
+| All files by Qwen3 preview | `all-files-qwen` | Score the filename and the first 320 characters of each of the two strongest passages per file. Requires the local reranker below. |
+
+Both score all indexed passages in the selected folders and source types
+using embedding similarity, keyword matches and passage length. Configure
+`OLLAMA_EMBED_MODEL` to match the index. Both use the standard embedding query
+instruction. A preview may miss evidence elsewhere in a file.
+
+Set `RAG_DOCUMENT_LIMIT=20` in .env to keep the default 20 highest-ranked
+files. Restart Bosuil after changing it. Both modes return the highest-scoring
+passages across those files, so multiple passages may come from the same
+file. The final passage count is independent of the file limit. Use the same
+passage budget when comparing the modes. With a file limit at least as large
+as the passage count, best-passage selection preserves the global top passages
+apart from ties.
+
+## Optional local Qwen3 reranking
+
+Select **Contextual + Qwen3-Reranker (0.6B)** for RAG or evaluation, or
+`qwen` in Search, `search --mode qwen` or `ask --retrieval-profile qwen`.
+Keep your contextual embedding configuration and index. Install CUDA PyTorch
+and the project's `reranker` extra in the Python environment running Bosuil.
+The scorer also supports CPU inference. Download the model once, for example
+
+```powershell
+python -m pip install -e ".[reranker]"
+hf download Qwen/Qwen3-Reranker-0.6B config.json tokenizer.json tokenizer_config.json model.safetensors --revision e61197ed45024b0ed8a2d74b80b4d909f1255473 --local-dir .reranker-model
+$env:BOSUIL_RERANKER_PATH = (Resolve-Path .reranker-model).Path
+```
+
+By default Bosuil looks for .reranker-model beside the Bosuil checkout.
+Model loading is local only. The scorer processes the first 80 scoped
+contextual hits (more when explicitly requested) in batches. Each question
+and passage pair must fit 8,192 tokens including instructions. Longer inputs
+raise an error to avoid silently dropping text. Higher scores indicate
+stronger relevance. Scores are logit differences and can be negative.

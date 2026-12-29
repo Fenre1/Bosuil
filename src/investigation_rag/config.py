@@ -70,6 +70,7 @@ class AppConfig:
     fact_ledger_output_tokens: int = 16_384
     metadata_llm_model: str = ""
     metadata_num_ctx: int = 16_384
+    rag_document_limit: int = 20
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -90,6 +91,7 @@ class AppConfig:
             ollama_embed_num_ctx=_positive_int_env("OLLAMA_EMBED_NUM_CTX", 0),
             ollama_llm_model=os.getenv("OLLAMA_LLM_MODEL", "").strip(),
             metadata_llm_model=os.getenv("METADATA_LLM_MODEL", "").strip(),
+            rag_document_limit=_positive_int_env("RAG_DOCUMENT_LIMIT", 20),
             metadata_num_ctx=_positive_int_env("METADATA_NUM_CTX", 16_384),
             ollama_embed_model=os.getenv("OLLAMA_EMBED_MODEL", "").strip(),
             ollama_embed_query_instruction=os.getenv(

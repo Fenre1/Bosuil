@@ -85,7 +85,7 @@ class SearchPanel(QWidget):
         self.query_edit.returnPressed.connect(self.run_search)
         self.query_edit.textChanged.connect(self.update_search_button_state)
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["keyword", "semantic", "hybrid", "contextual", "documents"])
+        self.mode_combo.addItems(["keyword", "semantic", "hybrid", "contextual", "qwen", "all-files", "all-files-qwen", "documents"])
         self.search_button = QPushButton("Search")
         self.search_button.setObjectName("PrimaryButton")
         self.search_button.clicked.connect(self.run_search)

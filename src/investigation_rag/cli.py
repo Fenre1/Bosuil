@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     search = sub.add_parser("search-investigation", help="Search one investigation.")
     add_investigation_selector(search)
     search.add_argument("query")
-    search.add_argument("--mode", choices=["keyword", "semantic", "hybrid", "contextual", "documents"], default="keyword")
+    search.add_argument("--mode", choices=["keyword", "semantic", "hybrid", "contextual", "qwen", "all-files", "all-files-qwen", "documents"], default="keyword")
     search.add_argument("--limit", type=int, default=None)
     search.add_argument(
         "--type",
@@ -309,7 +309,7 @@ def resolve_workspace(catalog: WorkspaceCatalog, args: argparse.Namespace) -> In
 
 
 def build_searcher(config: AppConfig, db: SQLiteDB, mode: str) -> object:
-    if mode in {"documents", "contextual"}:
+    if mode in {"documents", "contextual", "qwen", "all-files", "all-files-qwen"}:
         return build_rag_searcher(config, db, mode)
     keyword = KeywordSearcher(db)
     if mode == "keyword":
@@ -349,12 +349,22 @@ def build_rag_searcher(config: AppConfig, db: SQLiteDB, profile_name: str = "sta
             config.ollama_embed_model,
         )
         vector = VectorSearcher(db, store, embeddings, query_instruction=config.ollama_embed_query_instruction)
-    if normalized_profile == "contextual":
+    if normalized_profile in {"contextual", "qwen", "all-files", "all-files-qwen"}:
         from investigation_rag.retrieval.contextual import ContextualSearcher
 
         if vector is None:
             raise ValueError("Contextual hybrid requires OLLAMA_EMBED_MODEL to be configured.")
-        return ContextualSearcher(vector, profile_from_config(config, normalized_profile).final_answer_chunks)
+        budget = profile_from_config(config, normalized_profile).final_answer_chunks
+        if normalized_profile in {"all-files", "all-files-qwen"}:
+            from investigation_rag.retrieval.all_files import AllFilesSearcher
+
+            return AllFilesSearcher(vector, budget, config.rag_document_limit,
+                                    use_qwen=normalized_profile == "all-files-qwen")
+        direct = ContextualSearcher(vector, budget)
+        if normalized_profile == "qwen":
+            from investigation_rag.retrieval.rerank import QwenSearcher
+            return QwenSearcher(direct)
+        return direct
     if normalized_profile == "hyde":
         if vector is None:
             raise ValueError("Hyde retrieval requires OLLAMA_EMBED_MODEL to be configured.")

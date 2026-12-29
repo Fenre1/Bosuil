@@ -6,6 +6,9 @@ from dataclasses import dataclass, replace
 PROFILE_LABELS = {
     "standard": "Standard retrieval",
     "contextual": "Contextual hybrid",
+    "all-files": "All files by best passage",
+    "all-files-qwen": "All files by Qwen3 preview",
+    "qwen": "Contextual + Qwen3-Reranker (0.6B)",
     "deep": "Deep retrieval",
     "ledger": "Evidence ledger RAG",
     "hyde": "Hyde",
@@ -78,7 +81,7 @@ PROFILES = {
 
 def get_retrieval_profile(name: str | None) -> RetrievalProfile:
     key = (name or STANDARD_PROFILE.name).strip().lower()
-    if key in {"contextual", "ledger"} or key in DOCUMENT_PROFILES:
+    if key in {"contextual", "qwen", "all-files", "all-files-qwen", "ledger"} or key in DOCUMENT_PROFILES:
         return replace(STANDARD_PROFILE, name=key)
     if key not in PROFILES:
         raise ValueError(f"Unknown retrieval profile: {name}")
@@ -101,7 +104,7 @@ def profile_from_config(config: object, name: str | None) -> RetrievalProfile:
         )
     if key == "hyde":
         return HYDE_PROFILE
-    if key in {"standard", "contextual", "ledger"} or key in DOCUMENT_PROFILES:
+    if key in {"standard", "contextual", "qwen", "all-files", "all-files-qwen", "ledger"} or key in DOCUMENT_PROFILES:
         return RetrievalProfile(
             name=key,
             keyword_candidates=int(getattr(config, "rag_keyword_candidates", 64)),

@@ -42,3 +42,6 @@ app-data/
 Thumbs.db
 .idea/
 .vscode/
+
+# Local model weights and tokenizer
+.reranker-model/
